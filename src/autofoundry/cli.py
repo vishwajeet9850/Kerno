@@ -1,0 +1,346 @@
+"""Command-line interface for AUTOFOUNDRY Foundation Sprint."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from autofoundry.config import Settings
+from autofoundry.errors import AutoFoundryError
+from autofoundry.models import AgentResult, AgentRole, ResultStatus, WorkflowState
+from autofoundry.orchestrator import Orchestrator
+from autofoundry.providers.base import RetryPolicy
+from autofoundry.providers.gemini import GeminiProvider
+from autofoundry.providers.mock import MockProvider
+from autofoundry.security import configure_logging, redact_text
+from autofoundry.storage.sqlite import SQLiteTaskEventStore
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="autofoundry",
+        description="AUTOFOUNDRY deterministic orchestration CLI (Milestone 0 foundation).",
+    )
+    parser.add_argument(
+        "--db",
+        type=Path,
+        default=None,
+        help="Path to SQLite event store database (overrides AUTOFOUNDRY_DB_PATH).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Emit machine-readable JSON output.",
+    )
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # autofoundry doctor
+    doctor_p = subparsers.add_parser("doctor", help="Inspect runtime readiness and SQLite storage.")
+    doctor_p.add_argument(
+        "--provider",
+        choices=["mock", "gemini"],
+        default=None,
+        help="Optional provider to run independent config/auth diagnostics against.",
+    )
+    doctor_p.add_argument(
+        "--live",
+        action="store_true",
+        help="Perform a read-only live API connectivity check (no user prompts or tools).",
+    )
+
+    # autofoundry task ...
+    task_parser = subparsers.add_parser("task", help="Manage tasks and workflow events.")
+    task_sub = task_parser.add_subparsers(dest="task_command", required=True)
+
+    create_p = task_sub.add_parser("create", help="Create a new project task.")
+    create_p.add_argument("--title", required=True, help="Short task title.")
+    create_p.add_argument("--description", required=True, help="Detailed task description.")
+    create_p.add_argument("--max-retries", type=int, default=None, help="Retry ceiling (0-20).")
+    create_p.add_argument("--task-id", default=None, help="Optional explicit task ID.")
+
+    list_p = task_sub.add_parser("list", help="List tasks stored in the event store.")
+    list_p.add_argument(
+        "--state",
+        choices=[s.value for s in WorkflowState],
+        default=None,
+        help="Filter tasks by workflow state.",
+    )
+
+    show_p = task_sub.add_parser("show", help="Show current task projection.")
+    show_p.add_argument("task_id", help="Task identifier.")
+
+    trans_p = task_sub.add_parser("transition", help="Transition a task to a new state.")
+    trans_p.add_argument("task_id", help="Task identifier.")
+    trans_p.add_argument(
+        "--to",
+        required=True,
+        choices=[s.value for s in WorkflowState],
+        help="Target workflow state.",
+    )
+    trans_p.add_argument("--actor", default="human", help="Actor triggering the transition.")
+    trans_p.add_argument("--reason", default="", help="Optional audit reason.")
+
+    approve_p = task_sub.add_parser(
+        "approve",
+        help="Approve a task in AWAITING_APPROVAL (trusted local CLI operator).",
+    )
+    approve_p.add_argument("task_id", help="Task identifier.")
+    approve_p.add_argument(
+        "--to",
+        choices=[WorkflowState.IMPLEMENTING.value, WorkflowState.PLANNING.value],
+        default=WorkflowState.IMPLEMENTING.value,
+        help="Target state after human approval.",
+    )
+    approve_p.add_argument(
+        "--actor",
+        default="human",
+        help="Local operator label (unauthenticated trusted-local-user mode).",
+    )
+    approve_p.add_argument("--reason", default="", help="Optional audit reason.")
+
+    reject_p = task_sub.add_parser(
+        "reject",
+        help="Reject a task in AWAITING_APPROVAL (trusted local CLI operator).",
+    )
+    reject_p.add_argument("task_id", help="Task identifier.")
+    reject_p.add_argument(
+        "--return-to-planning",
+        action="store_true",
+        help="Return task to PLANNING instead of cancelling.",
+    )
+    reject_p.add_argument(
+        "--actor",
+        default="human",
+        help="Local operator label (unauthenticated trusted-local-user mode).",
+    )
+    reject_p.add_argument("--reason", default="", help="Optional audit reason.")
+
+    rec_p = task_sub.add_parser("record-event", help="Record an AgentResult event on a task.")
+    rec_p.add_argument("task_id", help="Task identifier.")
+    rec_p.add_argument(
+        "--role",
+        required=True,
+        choices=[
+            AgentRole.ARCHITECT.value,
+            AgentRole.DEVELOPER.value,
+            AgentRole.REVIEWER.value,
+            AgentRole.VERIFIER.value,
+        ],
+        help="Agent role producing the result.",
+    )
+    rec_p.add_argument(
+        "--status",
+        required=True,
+        choices=[s.value for s in ResultStatus],
+        help="Result outcome status.",
+    )
+    rec_p.add_argument("--summary", required=True, help="Summary of the recorded event.")
+    rec_p.add_argument(
+        "--next-state",
+        choices=[s.value for s in WorkflowState],
+        default=None,
+        help="Optional recommended next state to apply via state machine.",
+    )
+
+    mock_p = task_sub.add_parser(
+        "run-mock",
+        help="Execute an offline workflow cycle using MockProvider.",
+    )
+    mock_p.add_argument("task_id", help="Task identifier.")
+
+    hist_p = task_sub.add_parser("history", help="Print append-only event log for a task.")
+    hist_p.add_argument("task_id", help="Task identifier.")
+
+    return parser
+
+
+def _create_orchestrator(settings: Settings) -> tuple[Orchestrator, SQLiteTaskEventStore]:
+    store = SQLiteTaskEventStore(settings.db_path)
+    store.initialize()
+    mock_provider = MockProvider()
+    gemini_provider = GeminiProvider(
+        api_key=settings.gemini_api_key,
+        model_name=settings.gemini_model,
+        timeout_seconds=settings.provider_timeout_seconds,
+    )
+    orchestrator = Orchestrator(
+        store,
+        providers={
+            mock_provider.name: mock_provider,
+            gemini_provider.name: gemini_provider,
+        },
+        default_provider_name=mock_provider.name,
+        retry_policy=RetryPolicy(max_attempts=settings.provider_max_attempts),
+    )
+    return orchestrator, store
+
+
+def _emit(payload: Any, *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(payload, indent=2, default=str))
+        return
+
+    if isinstance(payload, list):
+        if not payload:
+            print("(none)")
+            return
+        for item in payload:
+            print(json.dumps(item, default=str))
+    elif isinstance(payload, dict):
+        for key, value in payload.items():
+            print(f"{key}: {value}")
+    else:
+        print(payload)
+
+
+def _handle_task_command(
+    args: argparse.Namespace,
+    orchestrator: Orchestrator,
+    settings: Settings,
+) -> Any:
+    cmd = args.task_command
+    if cmd == "create":
+        retries = args.max_retries if args.max_retries is not None else settings.max_retries
+        task = orchestrator.create_task(
+            args.title,
+            args.description,
+            max_retries=retries,
+            task_id=args.task_id,
+        )
+        return task.model_dump(mode="json")
+
+    if cmd == "list":
+        state_filter = WorkflowState(args.state) if args.state else None
+        return [t.model_dump(mode="json") for t in orchestrator.list_tasks(state=state_filter)]
+
+    if cmd == "show":
+        return orchestrator.get_task(args.task_id).model_dump(mode="json")
+
+    if cmd == "transition":
+        task = orchestrator.transition_task(
+            args.task_id,
+            WorkflowState(args.to),
+            actor=args.actor,
+            reason=args.reason,
+        )
+        return task.model_dump(mode="json")
+
+    if cmd == "approve":
+        task = orchestrator.approve_task(
+            args.task_id,
+            target_state=WorkflowState(args.to),
+            actor=args.actor,
+            reason=args.reason,
+        )
+        return task.model_dump(mode="json")
+
+    if cmd == "reject":
+        task = orchestrator.reject_task(
+            args.task_id,
+            actor=args.actor,
+            reason=args.reason,
+            return_to_planning=args.return_to_planning,
+        )
+        return task.model_dump(mode="json")
+
+    if cmd == "record-event":
+        result = AgentResult(
+            role=AgentRole(args.role),
+            status=ResultStatus(args.status),
+            summary=args.summary,
+            recommended_next_state=(WorkflowState(args.next_state) if args.next_state else None),
+        )
+        task = orchestrator.record_agent_result(
+            args.task_id,
+            result,
+            apply_recommended_transition=args.next_state is not None,
+        )
+        return task.model_dump(mode="json")
+
+    if cmd == "run-mock":
+        return orchestrator.run_mock_lifecycle(args.task_id).model_dump(mode="json")
+
+    if cmd == "history":
+        return [e.model_dump(mode="json") for e in orchestrator.get_history(args.task_id)]
+
+    raise ValueError(f"Unsupported task command: {cmd}")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point returning an integer exit code."""
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        settings = Settings.from_env(db_path=args.db)
+        configure_logging(settings.log_level)
+    except (AutoFoundryError, ValueError) as exc:
+        print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
+        return 1
+
+    if args.command == "doctor":
+        store = SQLiteTaskEventStore(settings.db_path)
+        try:
+            store.initialize()
+            info: dict[str, Any] = {
+                "status": "ok",
+                "python": sys.version.split()[0],
+                "sqlite": sqlite3.sqlite_version,
+                "db_path": str(settings.db_path),
+                "default_provider": settings.default_provider,
+                "env": settings.env,
+            }
+            exit_code = 0
+            if args.provider is not None:
+                mock_provider = MockProvider()
+                gemini_provider = GeminiProvider(
+                    api_key=settings.gemini_api_key,
+                    model_name=settings.gemini_model,
+                    timeout_seconds=settings.provider_timeout_seconds,
+                )
+                diag_orch = Orchestrator(
+                    store,
+                    providers={
+                        mock_provider.name: mock_provider,
+                        gemini_provider.name: gemini_provider,
+                    },
+                    default_provider_name=mock_provider.name,
+                )
+                report = diag_orch.check_provider_connectivity(
+                    args.provider,
+                    live=bool(args.live),
+                    timeout_seconds=min(settings.provider_timeout_seconds, 15.0),
+                )
+                info["provider_diagnostic"] = report.model_dump(mode="json")
+                if (args.live and report.live_connected is not True) or not report.config_valid:
+                    info["status"] = "error"
+                    exit_code = 1
+            _emit(info, as_json=args.json_output)
+            return exit_code
+        except AutoFoundryError as exc:
+            print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
+            return 1
+        finally:
+            store.close()
+
+    orchestrator, store = _create_orchestrator(settings)
+    try:
+        output = _handle_task_command(args, orchestrator, settings)
+        _emit(output, as_json=args.json_output)
+        return 0
+    except (AutoFoundryError, ValueError) as exc:
+        print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
+        return 1
+    finally:
+        store.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

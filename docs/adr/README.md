@@ -1,0 +1,11 @@
+# Architecture Decision Records (ADRs)
+
+This directory records key architectural and engineering decisions for **AUTOFOUNDRY**. Decisions follow a lightweight MADR-inspired format (`Context`, `Decision`, `Consequences`, `Alternatives Rejected`).
+
+| ID | Title | Status |
+| --- | --- | --- |
+| [ADR-0001](./0001-python-modular-control-plane-and-stack.md) | Python 3.12+ Modular Control Plane & Initial Stack | Accepted |
+| [ADR-0002](./0002-repository-layout-and-modular-monolith-start.md) | Repository Layout & Modular Monolith Start (`src/autofoundry/`) | Accepted |
+| [ADR-0003](./0003-deterministic-state-machine-and-append-only-event-log.md) | Deterministic State Machine & Append-Only SQLite Event Log | Accepted |
+| [ADR-0004](./0004-provider-abstraction-and-official-auth-only.md) | Vendor-Neutral `ProviderAdapter` & Official Auth Compliance | Accepted |
+| [ADR-0005](./0005-security-boundaries-and-human-approval-gates.md) | Trust Boundaries, Isolation Model & Human Approval Gates | Accepted |

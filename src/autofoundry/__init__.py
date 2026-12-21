@@ -1,0 +1,102 @@
+"""AUTOFOUNDRY — Deterministic multi-model autonomous AI software engineering platform."""
+
+from autofoundry.auth import ApprovalAuthorizer, AuthorizationResult, TrustedLocalUserAuthorizer
+from autofoundry.config import Settings
+from autofoundry.errors import (
+    AuthorizationError,
+    AutoFoundryError,
+    ConcurrentModificationError,
+    ConfigError,
+    InvalidStateTransitionError,
+    PersistenceError,
+    ProviderAuthenticationError,
+    ProviderCancelledError,
+    ProviderConnectionError,
+    ProviderError,
+    ProviderRateLimitError,
+    ProviderResponseError,
+    ProviderTimeoutError,
+    RetryLimitExceededError,
+    TaskAlreadyExistsError,
+    TaskNotFoundError,
+)
+from autofoundry.models import (
+    AgentResult,
+    AgentRole,
+    EventType,
+    ProviderConnectivityReport,
+    ProviderFailureMetadata,
+    ProviderRequest,
+    ProviderResponse,
+    ResultStatus,
+    ReviewFinding,
+    TaskEvent,
+    TaskRecord,
+    TokenUsage,
+    WorkflowState,
+)
+from autofoundry.orchestrator import Orchestrator
+from autofoundry.providers import (
+    GeminiProvider,
+    MockProvider,
+    ProviderAdapter,
+    ProviderDiagnostics,
+    RetryPolicy,
+)
+from autofoundry.security import RedactingLogFilter, configure_logging, redact_text, redact_value
+from autofoundry.state_machine import ALLOWED_TRANSITIONS, TERMINAL_STATES, WorkflowStateMachine
+from autofoundry.storage import SQLiteTaskEventStore, TaskEventStore
+
+__version__ = "0.1.0"
+
+__all__ = [
+    "ALLOWED_TRANSITIONS",
+    "TERMINAL_STATES",
+    "AgentResult",
+    "AgentRole",
+    "ApprovalAuthorizer",
+    "AuthorizationError",
+    "AuthorizationResult",
+    "AutoFoundryError",
+    "ConcurrentModificationError",
+    "ConfigError",
+    "EventType",
+    "GeminiProvider",
+    "InvalidStateTransitionError",
+    "MockProvider",
+    "Orchestrator",
+    "PersistenceError",
+    "ProviderAdapter",
+    "ProviderAuthenticationError",
+    "ProviderCancelledError",
+    "ProviderConnectionError",
+    "ProviderConnectivityReport",
+    "ProviderDiagnostics",
+    "ProviderError",
+    "ProviderFailureMetadata",
+    "ProviderRateLimitError",
+    "ProviderRequest",
+    "ProviderResponse",
+    "ProviderResponseError",
+    "ProviderTimeoutError",
+    "RedactingLogFilter",
+    "ResultStatus",
+    "RetryLimitExceededError",
+    "RetryPolicy",
+    "ReviewFinding",
+    "SQLiteTaskEventStore",
+    "Settings",
+    "TaskAlreadyExistsError",
+    "TaskEvent",
+    "TaskEventStore",
+    "TaskNotFoundError",
+    "TaskRecord",
+    "TokenUsage",
+    "TrustedLocalUserAuthorizer",
+    "WorkflowState",
+    "WorkflowStateMachine",
+    "__version__",
+    "configure_logging",
+    "redact_text",
+    "redact_value",
+]

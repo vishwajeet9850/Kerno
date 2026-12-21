@@ -1,0 +1,80 @@
+[build-system]
+requires = ["setuptools>=75.0,<85.0", "wheel>=0.44,<1.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autofoundry"
+version = "0.1.0"
+description = "Deterministic multi-model autonomous AI software engineering platform (Foundation Sprint)"
+readme = "README.md"
+requires-python = ">=3.12"
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
+dependencies = [
+    "pydantic>=2.10,<3.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3,<10.0",
+    "ruff>=0.9,<1.0",
+]
+# Planned for Milestone 1+ API server (not required in Milestone 0 core)
+api = [
+    "fastapi>=0.115,<1.0",
+    "uvicorn>=0.32,<1.0",
+]
+
+[project.scripts]
+autofoundry = "autofoundry.cli:main"
+
+[tool.setuptools.package-dir]
+"" = "src"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["autofoundry*"]
+
+[tool.setuptools.package-data]
+autofoundry = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+markers = [
+    "unit: fast offline unit tests",
+    "integration: offline multi-component integration tests",
+    "acceptance: end-to-end milestone acceptance tests",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "W",    # pycodestyle warnings
+    "F",    # pyflakes
+    "I",    # isort
+    "UP",   # pyupgrade
+    "B",    # flake8-bugbear
+    "S",    # flake8-bandit security checks
+    "SIM",  # flake8-simplify
+    "RUF",  # Ruff-specific rules
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101", "S603"]
+"scripts/**/*.py" = ["S101"]

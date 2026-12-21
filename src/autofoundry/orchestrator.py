@@ -1,0 +1,852 @@
+"""Deterministic central orchestrator coordinating tasks, events, and providers."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections.abc import Mapping
+from typing import Any
+from uuid import uuid4
+
+from autofoundry.auth import ApprovalAuthorizer, AuthorizationResult, TrustedLocalUserAuthorizer
+from autofoundry.errors import (
+    AuthorizationError,
+    ConcurrentModificationError,
+    InvalidStateTransitionError,
+    ProviderError,
+    RetryLimitExceededError,
+    TaskNotFoundError,
+)
+from autofoundry.models import (
+    AgentResult,
+    AgentRole,
+    EventType,
+    ProviderConnectivityReport,
+    ProviderFailureMetadata,
+    ProviderRequest,
+    ProviderResponse,
+    ResultStatus,
+    TaskEvent,
+    TaskRecord,
+    TokenUsage,
+    WorkflowState,
+    utc_now,
+)
+from autofoundry.providers.base import ProviderAdapter, ProviderDiagnostics, RetryPolicy
+from autofoundry.security import RedactingLogFilter, redact_text, redact_value
+from autofoundry.state_machine import (
+    ALLOWED_TRANSITIONS,
+    RETRY_TRANSITIONS,
+    TERMINAL_STATES,
+    WorkflowStateMachine,
+)
+from autofoundry.storage.base import TaskEventStore
+
+logger = logging.getLogger(__name__)
+if not any(isinstance(flt, RedactingLogFilter) for flt in logger.filters):
+    logger.addFilter(RedactingLogFilter())
+
+_STATE_TO_ROLE: dict[WorkflowState, AgentRole] = {
+    WorkflowState.PLANNING: AgentRole.ARCHITECT,
+    WorkflowState.IMPLEMENTING: AgentRole.DEVELOPER,
+    WorkflowState.REVIEWING: AgentRole.REVIEWER,
+    WorkflowState.VERIFYING: AgentRole.VERIFIER,
+}
+
+_APPROVAL_TARGETS: frozenset[WorkflowState] = frozenset(
+    {
+        WorkflowState.IMPLEMENTING,
+        WorkflowState.PLANNING,
+    }
+)
+
+
+class Orchestrator:
+    """Stateless-in-memory control plane backed by persistent TaskEventStore.
+
+    Every mutation updates the task projection and appends an immutable event
+    inside the store, ensuring complete state recovery across restarts.
+    """
+
+    def __init__(
+        self,
+        store: TaskEventStore,
+        *,
+        providers: Mapping[str, ProviderAdapter] | None = None,
+        state_machine: WorkflowStateMachine | None = None,
+        authorizer: ApprovalAuthorizer | None = None,
+        default_provider_name: str = "mock",
+        retry_policy: RetryPolicy | None = None,
+    ) -> None:
+        self._store = store
+        self._providers: dict[str, ProviderAdapter] = dict(providers or {})
+        self._state_machine = state_machine or WorkflowStateMachine()
+        self._authorizer: ApprovalAuthorizer = authorizer or TrustedLocalUserAuthorizer()
+        self._default_provider_name = default_provider_name
+        self._retry_policy = retry_policy or RetryPolicy()
+
+    def register_provider(self, adapter: ProviderAdapter) -> None:
+        """Register or replace a provider adapter by name."""
+        self._providers[adapter.name] = adapter
+
+    def check_provider_connectivity(
+        self,
+        provider_name: str | None = None,
+        *,
+        live: bool = False,
+        timeout_seconds: float = 10.0,
+    ) -> ProviderConnectivityReport:
+        """Verify provider configuration and (when ``live=True``) API reachability."""
+        provider = self._resolve_provider(provider_name)
+        if isinstance(provider, ProviderDiagnostics):
+            return provider.check_connectivity(live=live, timeout_seconds=timeout_seconds)
+        return ProviderConnectivityReport(
+            provider_name=provider.name,
+            model_name=provider.model_name,
+            config_valid=True,
+            live_checked=False,
+            live_connected=None,
+            status="config_only",
+            message=(
+                f"Adapter '{provider.name}' is registered and does not implement live "
+                "connectivity diagnostics."
+            ),
+        )
+
+    def create_task(
+        self,
+        title: str,
+        description: str,
+        *,
+        max_retries: int = 3,
+        metadata: dict[str, Any] | None = None,
+        task_id: str | None = None,
+        actor: str = "human",
+    ) -> TaskRecord:
+        """Create a new task in PENDING state and persist its creation event."""
+        now = utc_now()
+        resolved_id = task_id or f"task_{uuid4().hex[:12]}"
+        safe_title = redact_text(title)
+        safe_description = redact_text(description)
+        safe_metadata = redact_value(dict(metadata or {}))
+        safe_actor = redact_text(actor)
+        task = TaskRecord(
+            task_id=resolved_id,
+            title=safe_title,
+            description=safe_description,
+            state=WorkflowState.PENDING,
+            retry_count=0,
+            max_retries=max_retries,
+            created_at=now,
+            updated_at=now,
+            metadata=safe_metadata,
+        )
+        initial_event = TaskEvent(
+            event_id=self._new_event_id(),
+            task_id=resolved_id,
+            event_type=EventType.TASK_CREATED,
+            from_state=None,
+            to_state=WorkflowState.PENDING,
+            actor=safe_actor,
+            payload=redact_value({"title": safe_title, "max_retries": max_retries}),
+            created_at=now,
+        )
+        return self._store.create_task(task, initial_event)
+
+    def get_task(self, task_id: str) -> TaskRecord:
+        """Fetch an existing task or raise TaskNotFoundError."""
+        task = self._store.get_task(task_id)
+        if task is None:
+            raise TaskNotFoundError(task_id)
+        return task
+
+    def list_tasks(self, state: WorkflowState | None = None) -> list[TaskRecord]:
+        """List all persisted tasks, optionally filtered by state."""
+        return self._store.list_tasks(state=state)
+
+    def get_history(self, task_id: str) -> list[TaskEvent]:
+        """Return ordered audit events for an existing task."""
+        self.get_task(task_id)
+        return self._store.get_events(task_id)
+
+    def get_task_token_usage(self, task_id: str) -> TokenUsage:
+        """Aggregate observed input/output tokens across accepted agent result events."""
+        summary = self.get_task_usage_summary(task_id)
+        return TokenUsage(
+            input_tokens=summary["input_tokens"],
+            output_tokens=summary["output_tokens"],
+        )
+
+    def get_task_usage_summary(self, task_id: str) -> dict[str, int]:
+        """Return observed token totals plus explicit counts of missing usage reports."""
+        total_in = 0
+        total_out = 0
+        recorded_results = 0
+        events_with_usage = 0
+        events_missing_usage = 0
+        for event in self.get_history(task_id):
+            if event.event_type != EventType.AGENT_RESULT_RECORDED:
+                continue
+            recorded_results += 1
+            usage = event.payload.get("usage")
+            if (
+                isinstance(usage, dict)
+                and isinstance(usage.get("input_tokens"), int)
+                and not isinstance(usage.get("input_tokens"), bool)
+                and isinstance(usage.get("output_tokens"), int)
+                and not isinstance(usage.get("output_tokens"), bool)
+                and usage["input_tokens"] >= 0
+                and usage["output_tokens"] >= 0
+            ):
+                total_in += usage["input_tokens"]
+                total_out += usage["output_tokens"]
+                events_with_usage += 1
+            else:
+                events_missing_usage += 1
+        return {
+            "input_tokens": total_in,
+            "output_tokens": total_out,
+            "total_tokens": total_in + total_out,
+            "recorded_results": recorded_results,
+            "events_with_usage": events_with_usage,
+            "events_missing_usage": events_missing_usage,
+        }
+
+    def transition_task(
+        self,
+        task_id: str,
+        to_state: WorkflowState,
+        *,
+        actor: str = AgentRole.ORCHESTRATOR.value,
+        reason: str = "",
+        payload: dict[str, Any] | None = None,
+        event_type: EventType = EventType.STATE_TRANSITIONED,
+        approval_token: str | None = None,
+    ) -> TaskRecord:
+        """Validate and atomically execute a deterministic state transition with CAS."""
+        task = self.get_task(task_id)
+        auth_result: AuthorizationResult | None = None
+        if task.state == WorkflowState.AWAITING_APPROVAL:
+            auth_result = self._authorize_approval(
+                task=task,
+                claimed_actor=actor,
+                target_state=to_state,
+                approval_token=approval_token,
+            )
+
+        next_retry_count = self._state_machine.validate_transition(task, to_state)
+        now = utc_now()
+        event_payload = redact_value(dict(payload or {}))
+        if reason:
+            event_payload["reason"] = redact_text(reason)
+        event_payload["retry_count"] = next_retry_count
+        if auth_result is not None:
+            event_payload["principal_id"] = redact_text(auth_result.principal_id)
+            event_payload["auth_method"] = auth_result.auth_method
+
+        safe_actor = redact_text(actor)
+        event = TaskEvent(
+            event_id=self._new_event_id(),
+            task_id=task_id,
+            event_type=event_type,
+            from_state=task.state,
+            to_state=to_state,
+            actor=safe_actor,
+            payload=event_payload,
+            created_at=now,
+        )
+        persisted_task, _ = self._store.transition_task_and_append_events(
+            task_id,
+            expected_state=task.state,
+            expected_retry_count=task.retry_count,
+            to_state=to_state,
+            new_retry_count=next_retry_count,
+            updated_at=now,
+            events=[event],
+        )
+        return persisted_task
+
+    def approve_task(
+        self,
+        task_id: str,
+        *,
+        target_state: WorkflowState = WorkflowState.IMPLEMENTING,
+        actor: str = AgentRole.HUMAN.value,
+        reason: str = "",
+        approval_token: str | None = None,
+    ) -> TaskRecord:
+        """Explicitly approve a paused task in AWAITING_APPROVAL via ApprovalAuthorizer."""
+        task = self.get_task(task_id)
+        if task.state != WorkflowState.AWAITING_APPROVAL:
+            raise InvalidStateTransitionError(
+                task.state.value,
+                target_state.value,
+                "Task is not in AWAITING_APPROVAL state.",
+            )
+        if target_state not in _APPROVAL_TARGETS:
+            raise InvalidStateTransitionError(
+                task.state.value,
+                target_state.value,
+                "Approval target must be IMPLEMENTING or PLANNING.",
+            )
+        return self.transition_task(
+            task_id,
+            target_state,
+            actor=actor,
+            reason=reason or "Human approval granted",
+            event_type=EventType.APPROVAL_GRANTED,
+            approval_token=approval_token,
+        )
+
+    def reject_task(
+        self,
+        task_id: str,
+        *,
+        actor: str = AgentRole.HUMAN.value,
+        reason: str = "",
+        return_to_planning: bool = False,
+        approval_token: str | None = None,
+    ) -> TaskRecord:
+        """Explicitly reject a paused task in AWAITING_APPROVAL via ApprovalAuthorizer."""
+        target_state = WorkflowState.PLANNING if return_to_planning else WorkflowState.CANCELLED
+        task = self.get_task(task_id)
+        if task.state != WorkflowState.AWAITING_APPROVAL:
+            raise InvalidStateTransitionError(
+                task.state.value,
+                target_state.value,
+                "Task is not in AWAITING_APPROVAL state.",
+            )
+        return self.transition_task(
+            task_id,
+            target_state,
+            actor=actor,
+            reason=reason or "Human approval rejected",
+            event_type=EventType.APPROVAL_REJECTED,
+            approval_token=approval_token,
+        )
+
+    def record_agent_result(
+        self,
+        task_id: str,
+        result: AgentResult,
+        *,
+        actor: str | None = None,
+        apply_recommended_transition: bool = False,
+        provider_metadata: dict[str, Any] | None = None,
+    ) -> TaskRecord:
+        """Validate an AgentResult before accepting it, or log AGENT_RESULT_REJECTED."""
+        task = self.get_task(task_id)
+        if task.state in TERMINAL_STATES:
+            raise InvalidStateTransitionError(
+                task.state.value,
+                task.state.value,
+                f"Cannot record agent result on terminal task in state '{task.state.value}'.",
+            )
+
+        resolved_actor = redact_text(actor or result.role.value)
+        event_payload = result.model_dump(mode="json")
+        if provider_metadata:
+            event_payload.update(provider_metadata)
+
+        # Validate stage-role alignment and any recommended next state before accepting result.
+        next_retry_count: int | None = None
+        try:
+            self._validate_stage_role(task.state, result.role)
+            if result.recommended_next_state is not None:
+                self._validate_agent_recommendation(task, result)
+                next_retry_count = self._state_machine.validate_transition(
+                    task, result.recommended_next_state
+                )
+        except (InvalidStateTransitionError, RetryLimitExceededError) as exc:
+            rejected_payload: dict[str, Any] = {
+                "reason": str(exc),
+                "submitted_result": result.model_dump(mode="json"),
+            }
+            if provider_metadata:
+                rejected_payload["provider_metadata"] = dict(provider_metadata)
+            self._store.append_event_if_task_matches(
+                TaskEvent(
+                    event_id=self._new_event_id(),
+                    task_id=task_id,
+                    event_type=EventType.AGENT_RESULT_REJECTED,
+                    from_state=task.state,
+                    to_state=task.state,
+                    actor=resolved_actor,
+                    payload=redact_value(rejected_payload),
+                    created_at=utc_now(),
+                ),
+                expected_state=task.state,
+                expected_retry_count=task.retry_count,
+            )
+            raise
+
+        now = utc_now()
+        accepted_event = TaskEvent(
+            event_id=self._new_event_id(),
+            task_id=task_id,
+            event_type=EventType.AGENT_RESULT_RECORDED,
+            from_state=task.state,
+            to_state=task.state,
+            actor=resolved_actor,
+            payload=redact_value(event_payload),
+            created_at=now,
+        )
+
+        if (
+            apply_recommended_transition
+            and result.recommended_next_state is not None
+            and next_retry_count is not None
+        ):
+            target = result.recommended_next_state
+            transition_event = TaskEvent(
+                event_id=self._new_event_id(),
+                task_id=task_id,
+                event_type=EventType.STATE_TRANSITIONED,
+                from_state=task.state,
+                to_state=target,
+                actor=resolved_actor,
+                payload=redact_value(
+                    {
+                        "reason": f"Recommended by {result.role.value}",
+                        "retry_count": next_retry_count,
+                    }
+                ),
+                created_at=now,
+            )
+            persisted_task, _ = self._store.transition_task_and_append_events(
+                task_id,
+                expected_state=task.state,
+                expected_retry_count=task.retry_count,
+                to_state=target,
+                new_retry_count=next_retry_count,
+                updated_at=now,
+                events=[accepted_event, transition_event],
+            )
+            return persisted_task
+
+        self._store.append_event_if_task_matches(
+            accepted_event,
+            expected_state=task.state,
+            expected_retry_count=task.retry_count,
+        )
+        return self.get_task(task_id)
+
+    def execute_provider_step(
+        self,
+        task_id: str,
+        role: AgentRole,
+        prompt: str,
+        *,
+        provider_name: str | None = None,
+        apply_transition: bool = True,
+        context_artifacts: list[str] | None = None,
+        timeout_seconds: float | None = None,
+    ) -> tuple[TaskRecord, ProviderResponse]:
+        """Dispatch a structured request to a ProviderAdapter and persist full outcome."""
+        task = self.get_task(task_id)
+        self._validate_stage_role(task.state, role)
+
+        provider = self._resolve_provider(provider_name)
+        request = ProviderRequest(
+            request_id=f"req_{uuid4().hex[:12]}",
+            task_id=task.task_id,
+            role=role,
+            prompt=prompt,
+            context_artifacts=list(context_artifacts or []),
+            timeout_seconds=timeout_seconds,
+            metadata={"task_state": task.state.value, "retry_count": task.retry_count},
+        )
+        self._store.append_event_if_task_matches(
+            TaskEvent(
+                event_id=self._new_event_id(),
+                task_id=task.task_id,
+                event_type=EventType.PROVIDER_REQUESTED,
+                from_state=task.state,
+                to_state=task.state,
+                actor=AgentRole.ORCHESTRATOR.value,
+                payload=redact_value(
+                    {
+                        "request_id": request.request_id,
+                        "provider": provider.name,
+                        "model": provider.model_name,
+                        "role": role.value,
+                        "timeout_seconds": timeout_seconds,
+                    }
+                ),
+                created_at=utc_now(),
+            ),
+            expected_state=task.state,
+            expected_retry_count=task.retry_count,
+        )
+
+        max_attempts = self._retry_policy.max_attempts
+        started = time.perf_counter()
+        response: ProviderResponse | None = None
+        last_provider_exc: ProviderError | None = None
+        attempt = 0
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                candidate = provider.execute(request)
+                self._validate_provider_response(request, candidate, provider)
+                response = candidate
+                break
+            except (asyncio.CancelledError, KeyboardInterrupt) as exc:
+                elapsed_ms = round((time.perf_counter() - started) * 1000.0, 3)
+                failure = ProviderFailureMetadata(
+                    error_type=type(exc).__name__,
+                    message=f"Provider execution interrupted/cancelled: {type(exc).__name__}",
+                    retryable=False,
+                    error_code="cancelled",
+                    attempts=attempt,
+                )
+                self._record_provider_failed(
+                    task=task,
+                    request=request,
+                    provider=provider,
+                    role=role,
+                    elapsed_ms=elapsed_ms,
+                    failure=failure,
+                )
+                raise
+            except Exception as exc:
+                provider_exc = (
+                    exc
+                    if isinstance(exc, ProviderError)
+                    else ProviderError(provider.name, str(exc))
+                )
+                last_provider_exc = provider_exc
+                if provider_exc.retryable and attempt < max_attempts:
+                    if self._retry_policy.backoff_seconds > 0:
+                        time.sleep(self._retry_policy.backoff_seconds)
+                    continue
+                elapsed_ms = round((time.perf_counter() - started) * 1000.0, 3)
+                failure = ProviderFailureMetadata(
+                    error_type=type(exc).__name__,
+                    message=provider_exc.message,
+                    retryable=provider_exc.retryable,
+                    error_code=provider_exc.error_code,
+                    status_code=provider_exc.status_code,
+                    attempts=attempt,
+                )
+                self._record_provider_failed(
+                    task=task,
+                    request=request,
+                    provider=provider,
+                    role=role,
+                    elapsed_ms=elapsed_ms,
+                    failure=failure,
+                )
+                logger.warning(
+                    "Provider step failed for task=%s request=%s attempts=%d: %s",
+                    task.task_id,
+                    request.request_id,
+                    attempt,
+                    provider_exc.message,
+                )
+                raise provider_exc from exc
+
+        if response is None:
+            raise last_provider_exc or ProviderError(
+                provider.name, "Provider returned no response."
+            )
+
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 3)
+        provider_metadata: dict[str, Any] = {
+            "request_id": response.request_id,
+            "provider": response.provider_name,
+            "model": response.model_name,
+            "raw_response_id": response.raw_response_id,
+            "latency_ms": response.latency_ms if response.latency_ms > 0 else elapsed_ms,
+            "attempts": attempt,
+            "usage": response.usage.model_dump(mode="json") if response.usage is not None else None,
+            "usage_missing": response.usage is None,
+        }
+        updated_task = self.record_agent_result(
+            task.task_id,
+            response.agent_result,
+            actor=f"{provider.name}:{response.model_name}",
+            apply_recommended_transition=apply_transition,
+            provider_metadata=provider_metadata,
+        )
+        return updated_task, response
+
+    def _record_provider_failed(
+        self,
+        *,
+        task: TaskRecord,
+        request: ProviderRequest,
+        provider: ProviderAdapter,
+        role: AgentRole,
+        elapsed_ms: float,
+        failure: ProviderFailureMetadata,
+    ) -> None:
+        failed_payload = redact_value(
+            {
+                "request_id": request.request_id,
+                "provider": provider.name,
+                "model": provider.model_name,
+                "role": role.value,
+                "latency_ms": elapsed_ms,
+                "failure": failure.model_dump(mode="json"),
+            }
+        )
+        try:
+            self._store.append_event_if_task_matches(
+                TaskEvent(
+                    event_id=self._new_event_id(),
+                    task_id=task.task_id,
+                    event_type=EventType.PROVIDER_FAILED,
+                    from_state=task.state,
+                    to_state=task.state,
+                    actor=f"{provider.name}:{provider.model_name}",
+                    payload=failed_payload,
+                    created_at=utc_now(),
+                ),
+                expected_state=task.state,
+                expected_retry_count=task.retry_count,
+            )
+        except ConcurrentModificationError:
+            failed_payload["dispatched_from_state"] = task.state.value
+            self._store.append_event(
+                TaskEvent(
+                    event_id=self._new_event_id(),
+                    task_id=task.task_id,
+                    event_type=EventType.PROVIDER_FAILED,
+                    from_state=None,
+                    to_state=None,
+                    actor=f"{provider.name}:{provider.model_name}",
+                    payload=failed_payload,
+                    created_at=utc_now(),
+                )
+            )
+
+    def run_mock_lifecycle(
+        self,
+        task_id: str,
+        *,
+        provider_name: str | None = None,
+        max_steps: int | None = None,
+    ) -> TaskRecord:
+        """Advance a task deterministically through active stages using a ProviderAdapter."""
+        task = self.get_task(task_id)
+        if task.state == WorkflowState.PENDING:
+            task = self.transition_task(
+                task_id,
+                WorkflowState.PLANNING,
+                reason="Starting workflow pipeline",
+            )
+
+        step_limit = max_steps if max_steps is not None else 4 + (task.max_retries * 3)
+        steps = 0
+        while task.state not in TERMINAL_STATES and task.state != WorkflowState.AWAITING_APPROVAL:
+            if steps >= step_limit:
+                return self.transition_task(
+                    task_id,
+                    WorkflowState.FAILED,
+                    event_type=EventType.TASK_FAILED,
+                    reason=f"Step ceiling ({step_limit}) reached before completion.",
+                )
+
+            role = _STATE_TO_ROLE.get(task.state)
+            if role is None:
+                break
+
+            prev_state = task.state
+            prev_retry = task.retry_count
+            prompt = f"Execute {role.value} stage for task '{task.title}': {task.description}"
+            try:
+                task, response = self.execute_provider_step(
+                    task_id,
+                    role,
+                    prompt,
+                    provider_name=provider_name,
+                    apply_transition=True,
+                )
+            except RetryLimitExceededError as exc:
+                return self.transition_task(
+                    task_id,
+                    WorkflowState.FAILED,
+                    event_type=EventType.TASK_FAILED,
+                    reason=str(exc),
+                )
+
+            if task.state == prev_state and task.retry_count == prev_retry:
+                if (
+                    response.agent_result.status == ResultStatus.BLOCKED
+                    and WorkflowState.AWAITING_APPROVAL in ALLOWED_TRANSITIONS[task.state]
+                ):
+                    return self.transition_task(
+                        task_id,
+                        WorkflowState.AWAITING_APPROVAL,
+                        actor=f"{response.provider_name}:{response.model_name}",
+                        reason="Provider reported BLOCKED; awaiting human review",
+                    )
+                return self.transition_task(
+                    task_id,
+                    WorkflowState.FAILED,
+                    event_type=EventType.TASK_FAILED,
+                    reason="No progress: provider step did not advance workflow state.",
+                )
+
+            steps += 1
+
+        return task
+
+    def _authorize_approval(
+        self,
+        *,
+        task: TaskRecord,
+        claimed_actor: str,
+        target_state: WorkflowState,
+        approval_token: str | None,
+    ) -> AuthorizationResult:
+        auth = self._authorizer.authorize_approval(
+            task=task,
+            claimed_actor=claimed_actor,
+            target_state=target_state,
+            approval_token=approval_token,
+        )
+        if not auth.authorized:
+            raise AuthorizationError(
+                task.state.value,
+                target_state.value,
+                auth.reason or "Approval authorization denied.",
+            )
+        return auth
+
+    @staticmethod
+    def _validate_stage_role(state: WorkflowState, role: AgentRole) -> None:
+        if role in {AgentRole.HUMAN, AgentRole.ORCHESTRATOR}:
+            raise InvalidStateTransitionError(
+                state.value,
+                state.value,
+                f"Role '{role.value}' is not valid for agent/provider execution.",
+            )
+        expected_role = _STATE_TO_ROLE.get(state)
+        if expected_role is None:
+            raise InvalidStateTransitionError(
+                state.value,
+                state.value,
+                f"Cannot execute agent/provider role '{role.value}' in state '{state.value}'.",
+            )
+        if role != expected_role:
+            raise InvalidStateTransitionError(
+                state.value,
+                state.value,
+                f"Workflow state '{state.value}' requires role '{expected_role.value}', "
+                f"got '{role.value}'.",
+            )
+
+    @staticmethod
+    def _validate_provider_response(
+        request: ProviderRequest,
+        response: ProviderResponse,
+        provider: ProviderAdapter,
+    ) -> None:
+        if response.request_id != request.request_id:
+            raise ProviderError(
+                provider.name,
+                f"Mismatched request_id '{response.request_id}' != '{request.request_id}'.",
+                error_code="invalid_response",
+                retryable=False,
+            )
+        if response.provider_name != provider.name:
+            raise ProviderError(
+                provider.name,
+                f"Mismatched provider_name '{response.provider_name}' != '{provider.name}'.",
+                error_code="invalid_response",
+                retryable=False,
+            )
+        if response.model_name != provider.model_name:
+            raise ProviderError(
+                provider.name,
+                f"Mismatched model_name '{response.model_name}' != '{provider.model_name}'.",
+                error_code="invalid_response",
+                retryable=False,
+            )
+        if response.agent_result.role != request.role:
+            raise ProviderError(
+                provider.name,
+                f"Mismatched agent role '{response.agent_result.role.value}' "
+                f"!= expected '{request.role.value}'.",
+                error_code="invalid_response",
+                retryable=False,
+            )
+
+    @staticmethod
+    def _validate_agent_recommendation(task: TaskRecord, result: AgentResult) -> None:
+        target = result.recommended_next_state
+        if target is None:
+            return
+
+        Orchestrator._validate_stage_role(task.state, result.role)
+
+        if result.status == ResultStatus.FAILED:
+            if target != WorkflowState.FAILED:
+                raise InvalidStateTransitionError(
+                    task.state.value,
+                    target.value,
+                    f"ResultStatus.FAILED cannot transition to '{target.value}'.",
+                )
+            return
+
+        if result.status == ResultStatus.BLOCKED:
+            if target not in {
+                WorkflowState.AWAITING_APPROVAL,
+                WorkflowState.FAILED,
+                WorkflowState.CANCELLED,
+            }:
+                raise InvalidStateTransitionError(
+                    task.state.value,
+                    target.value,
+                    f"ResultStatus.BLOCKED cannot transition to '{target.value}'.",
+                )
+            return
+
+        if result.status == ResultStatus.CHANGES_REQUESTED:
+            if target not in {
+                WorkflowState.IMPLEMENTING,
+                WorkflowState.PLANNING,
+                WorkflowState.AWAITING_APPROVAL,
+            }:
+                raise InvalidStateTransitionError(
+                    task.state.value,
+                    target.value,
+                    f"ResultStatus.CHANGES_REQUESTED cannot transition to '{target.value}'.",
+                )
+            return
+
+        # ResultStatus.SUCCESS
+        if target in {WorkflowState.FAILED, WorkflowState.CANCELLED} or (
+            (task.state, target) in RETRY_TRANSITIONS
+        ):
+            raise InvalidStateTransitionError(
+                task.state.value,
+                target.value,
+                f"ResultStatus.SUCCESS is inconsistent with target '{target.value}'.",
+            )
+        if target == WorkflowState.COMPLETED and (
+            task.state != WorkflowState.VERIFYING or result.role != AgentRole.VERIFIER
+        ):
+            raise InvalidStateTransitionError(
+                task.state.value,
+                target.value,
+                "Only VERIFIER with ResultStatus.SUCCESS from VERIFYING may complete a task.",
+            )
+
+    def _resolve_provider(self, provider_name: str | None) -> ProviderAdapter:
+        name = provider_name or self._default_provider_name
+        provider = self._providers.get(name)
+        if provider is None:
+            available = ", ".join(sorted(self._providers)) or "<none>"
+            raise ProviderError(
+                name,
+                f"Provider is not registered. Registered providers: [{available}].",
+            )
+        return provider
+
+    @staticmethod
+    def _new_event_id() -> str:
+        return f"evt_{uuid4().hex[:16]}"
