@@ -14,6 +14,7 @@ from autofoundry.errors import (
     AuthorizationError,
     ConcurrentModificationError,
     InvalidStateTransitionError,
+    ProviderCancelledError,
     ProviderError,
     RetryLimitExceededError,
     TaskNotFoundError,
@@ -33,7 +34,13 @@ from autofoundry.models import (
     WorkflowState,
     utc_now,
 )
-from autofoundry.providers.base import ProviderAdapter, ProviderDiagnostics, RetryPolicy
+from autofoundry.providers.base import (
+    CancellableProviderAdapter,
+    CancellationToken,
+    ProviderAdapter,
+    ProviderDiagnostics,
+    RetryPolicy,
+)
 from autofoundry.security import RedactingLogFilter, redact_text, redact_value
 from autofoundry.state_machine import (
     ALLOWED_TRANSITIONS,
@@ -442,6 +449,7 @@ class Orchestrator:
         apply_transition: bool = True,
         context_artifacts: list[str] | None = None,
         timeout_seconds: float | None = None,
+        cancel_token: CancellationToken | None = None,
     ) -> tuple[TaskRecord, ProviderResponse]:
         """Dispatch a structured request to a ProviderAdapter and persist full outcome."""
         task = self.get_task(task_id)
@@ -486,9 +494,34 @@ class Orchestrator:
         last_provider_exc: ProviderError | None = None
         attempt = 0
 
+        if cancel_token is not None and cancel_token.is_cancelled:
+            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 3)
+            cancel_exc = ProviderCancelledError(
+                provider.name,
+                "Provider request cancelled before dispatch.",
+            )
+            self._record_provider_failed(
+                task=task,
+                request=request,
+                provider=provider,
+                role=role,
+                elapsed_ms=elapsed_ms,
+                failure=ProviderFailureMetadata(
+                    error_type=type(cancel_exc).__name__,
+                    message=cancel_exc.message,
+                    retryable=False,
+                    error_code=cancel_exc.error_code,
+                    attempts=0,
+                ),
+            )
+            raise cancel_exc
+
         for attempt in range(1, max_attempts + 1):
             try:
-                candidate = provider.execute(request)
+                if cancel_token is not None and isinstance(provider, CancellableProviderAdapter):
+                    candidate = provider.execute_cancellable(request, cancel_token)
+                else:
+                    candidate = provider.execute(request)
                 self._validate_provider_response(request, candidate, provider)
                 response = candidate
                 break
@@ -519,7 +552,52 @@ class Orchestrator:
                 last_provider_exc = provider_exc
                 if provider_exc.retryable and attempt < max_attempts:
                     if self._retry_policy.backoff_seconds > 0:
-                        time.sleep(self._retry_policy.backoff_seconds)
+                        if cancel_token is not None:
+                            cancelled = cancel_token.wait(self._retry_policy.backoff_seconds)
+                            if cancelled:
+                                elapsed_ms = round((time.perf_counter() - started) * 1000.0, 3)
+                                cancel_exc = ProviderCancelledError(
+                                    provider.name,
+                                    "Provider request cancelled during retry backoff.",
+                                )
+                                self._record_provider_failed(
+                                    task=task,
+                                    request=request,
+                                    provider=provider,
+                                    role=role,
+                                    elapsed_ms=elapsed_ms,
+                                    failure=ProviderFailureMetadata(
+                                        error_type=type(cancel_exc).__name__,
+                                        message=cancel_exc.message,
+                                        retryable=False,
+                                        error_code=cancel_exc.error_code,
+                                        attempts=attempt,
+                                    ),
+                                )
+                                raise cancel_exc from exc
+                        else:
+                            time.sleep(self._retry_policy.backoff_seconds)
+                    elif cancel_token is not None and cancel_token.is_cancelled:
+                        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 3)
+                        cancel_exc = ProviderCancelledError(
+                            provider.name,
+                            "Provider request cancelled before retry.",
+                        )
+                        self._record_provider_failed(
+                            task=task,
+                            request=request,
+                            provider=provider,
+                            role=role,
+                            elapsed_ms=elapsed_ms,
+                            failure=ProviderFailureMetadata(
+                                error_type=type(cancel_exc).__name__,
+                                message=cancel_exc.message,
+                                retryable=False,
+                                error_code=cancel_exc.error_code,
+                                attempts=attempt,
+                            ),
+                        )
+                        raise cancel_exc from exc
                     continue
                 elapsed_ms = round((time.perf_counter() - started) * 1000.0, 3)
                 failure = ProviderFailureMetadata(

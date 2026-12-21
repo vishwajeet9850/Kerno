@@ -1,48 +1,58 @@
-# AUTOFOUNDRY
+# Kerno
 
-> **Autonomous, Multi-Model AI Software Engineering Platform — Foundation Sprint (Milestone 0)**
+**A deterministic foundation for controlled, multi-model AI software engineering.**
 
-AUTOFOUNDRY is an open-source, deterministic orchestration platform where specialized AI roles collaborate under strict control-plane governance to plan, implement, independently review, and empirically verify software changes.
+Kerno coordinates software engineering work through explicit workflow states, validated data, bounded retries, and an append-only event history. Its aim is to make AI-assisted development observable and reviewable, with clear boundaries around provider access and execution.
 
----
+The repository is actively building that foundation. It currently includes the deterministic orchestration and persistence core, an offline mock provider, and an official Gemini API adapter. **The autonomous coding loop and unrestricted prompt execution are not implemented.** The Python distribution and import package are still named `autofoundry` while the project is branded Kerno.
 
-## Project Status: Milestone 0 (Engineering Foundation)
+## What Kerno does today
 
-**Implemented & Verified in Milestone 0:**
-- Installable Python 3.12+ package (`autofoundry`) with `autofoundry` CLI entry point.
-- Strict **Pydantic v2** schemas for tasks, workflow states, events, agent results, and provider payloads.
-- **Deterministic workflow state machine** (`autofoundry.state_machine`) enforcing allowed transitions, terminal immutability, human approval states (`AWAITING_APPROVAL`), and hard retry ceilings.
-- **Append-only SQLite event log + projection** (`autofoundry.storage.SQLiteTaskEventStore`) with WAL mode and full state recovery across process restarts.
-- **Vendor-neutral `ProviderAdapter` interface** (`autofoundry.providers.base`) and offline **`MockProvider`** (`autofoundry.providers.mock`) requiring zero API credits or network access.
-- Comprehensive architectural, competitive, security, provider-compliance, and ADR documentation in [`docs/`](./docs/).
+- Models tasks and agent/provider payloads with strict Pydantic v2 schemas.
+- Enforces workflow transitions, approval states, terminal-state rules, and retry limits in a deterministic state machine.
+- Stores task events in an append-only SQLite log and recovers task state after restart.
+- Supports an offline `MockProvider` and an official Gemini REST adapter using API-key header authentication.
+- Validates provider responses and blocks redirects that could send the Gemini API key to another origin.
+- Supports cancellable Gemini TCP/TLS setup and in-flight HTTP requests, with cancellation recorded through the orchestration workflow.
+- Provides a CLI for task management, provider checks, and the offline mock workflow.
 
-**Planned for Subsequent Milestones (Not Yet Implemented):**
-- Live official OpenAI, Google Gemini/Vertex, and Anthropic Claude provider adapters (Milestone 1).
-- Git worktree isolation, Docker sandboxing, and deterministic automated verification engine (Milestone 2).
-- FastAPI control-plane server, persistent cross-task project memory, PostgreSQL backend adapter, and React + TypeScript + Vite console (Milestone 3).
+## Project status
 
----
+**Milestone 1-A is in progress.** The Gemini adapter and provider foundation are implemented, with offline regression coverage. A live Gemini API check has not been run. Other provider adapters, model routing, streaming, and database migration/lease work remain open.
 
-## Quickstart (Offline Foundation)
+Kerno does not yet execute arbitrary user prompts as an autonomous coding loop. Prompt-injection defenses and runtime guardrails are part of Milestone 1-B; isolated workspaces and sandboxed code execution are planned for Milestone 2. See the [roadmap](docs/ROADMAP.md) for the full plan and completion state.
+
+## Quickstart
+
+Requires Python 3.12 or newer.
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 ```
 
-> **Windows Note:** PowerShell `ExecutionPolicy` blocks `.\.venv\Scripts\Activate.ps1` on many systems. Running executables directly via `.\.venv\Scripts\python.exe`, `.\.venv\Scripts\autofoundry.exe`, `.\.venv\Scripts\ruff.exe`, and `.\.venv\Scripts\pytest.exe` works without altering execution policy. (If script execution is permitted, you may activate via `.\.venv\Scripts\Activate.ps1`, or on Linux/macOS via `source .venv/bin/activate`.)
+On Windows, run the virtual environment executables directly if PowerShell blocks activation scripts. On Linux or macOS, use `.venv/bin/` executables.
 
-Verify the foundation using the CLI or smoke script:
+Create and run a task with the offline mock provider:
 
 ```powershell
-.\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task create --title "Initial foundation check" --description "Verify deterministic workflow"
+.\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task create --title "Foundation check" --description "Verify the deterministic workflow"
 .\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task list
+```
+
+Then use the task ID printed by `task create`:
+
+```powershell
 .\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task show <task_id>
 .\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task run-mock <task_id>
 .\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task history <task_id>
 ```
 
-Run automated checks:
+The Gemini adapter uses an official API key supplied through the project's provider configuration. See [provider integration guidance](docs/PROVIDER_INTEGRATIONS.md) before enabling live connectivity.
+
+## Verification
+
+Run the repository checks from the project virtual environment:
 
 ```powershell
 .\.venv\Scripts\ruff.exe check .
@@ -51,17 +61,10 @@ Run automated checks:
 .\.venv\Scripts\python.exe scripts/verify_foundation.py
 ```
 
----
+## Documentation
 
-## Documentation Map
+- [Product brief](docs/PRODUCT_BRIEF.md) | [Architecture](docs/ARCHITECTURE.md) | [Requirements](docs/REQUIREMENTS.md)
+- [Roadmap](docs/ROADMAP.md) | [Security model](docs/SECURITY.md) | [Provider integrations](docs/PROVIDER_INTEGRATIONS.md)
+- [Architecture decision records](docs/adr/README.md) | [Contributing guide](CONTRIBUTING.md) | [Agent guidelines](AGENTS.md)
 
-- [Product Brief](./docs/PRODUCT_BRIEF.md)
-- [Technical Requirements](./docs/REQUIREMENTS.md)
-- [Competitive & Ecosystem Analysis](./docs/COMPETITIVE_ANALYSIS.md)
-- [System Architecture](./docs/ARCHITECTURE.md)
-- [Provider Integration Feasibility & Compliance Matrix](./docs/PROVIDER_INTEGRATIONS.md)
-- [Security Architecture & Threat Model](./docs/SECURITY.md)
-- [Engineering Quality Standards](./docs/QUALITY_STANDARDS.md)
-- [Engineering Roadmap](./docs/ROADMAP.md)
-- [Architecture Decision Records (ADRs)](./docs/adr/README.md)
-- [Agent Guidelines](./AGENTS.md) · [Contributing Guide](./CONTRIBUTING.md)
+This repository currently has no license. Public availability does not grant reuse rights; a license may be added later.

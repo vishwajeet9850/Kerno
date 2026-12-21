@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
+import http.server
 import io
 import json
+import socket
+import threading
+import time
 import urllib.error
-import urllib.request
-from email.message import Message
 from typing import Any
 
 import pytest
@@ -15,6 +18,7 @@ from pydantic import SecretStr
 
 from autofoundry.errors import (
     ProviderAuthenticationError,
+    ProviderCancelledError,
     ProviderConnectionError,
     ProviderRateLimitError,
     ProviderResponseError,
@@ -28,17 +32,15 @@ from autofoundry.models import (
     WorkflowState,
 )
 from autofoundry.providers import (
+    CancellableProviderAdapter,
+    CancellationToken,
     GeminiHttpRequest,
     GeminiHttpResponse,
     GeminiProvider,
     ProviderAdapter,
     ProviderDiagnostics,
 )
-from autofoundry.providers.gemini import (
-    _default_transport,
-    _origin,
-    _SameOriginHTTPSRedirectHandler,
-)
+from autofoundry.providers.gemini import _default_transport
 
 pytestmark = pytest.mark.unit
 
@@ -84,6 +86,7 @@ def _ok_body(
 def test_gemini_provider_protocols_and_safe_repr() -> None:
     provider = GeminiProvider(api_key=SecretStr(TEST_SECRET_PLACEHOLDER))
     assert isinstance(provider, ProviderAdapter)
+    assert isinstance(provider, CancellableProviderAdapter)
     assert isinstance(provider, ProviderDiagnostics)
     assert provider.name == "gemini"
     assert provider.model_name == "gemini-2.5-flash"
@@ -353,35 +356,41 @@ def test_execute_timeout_connection_and_cancellation_semantics() -> None:
     ],
 )
 def test_default_transport_blocks_disallowed_redirects_without_forwarding_key(
-    monkeypatch: pytest.MonkeyPatch,
     redirect_target: str,
 ) -> None:
-    observed_requests: list[tuple[str, dict[str, str]]] = []
-    real_build_opener = urllib.request.build_opener
+    observed: list[tuple[str, int, str, dict[str, str]]] = []
 
-    class FakeRedirectHTTPSHandler(urllib.request.HTTPSHandler):
-        def https_open(self, req: urllib.request.Request) -> Any:
-            observed_requests.append((req.full_url, dict(req.header_items())))
-            hdrs = Message()
-            hdrs["Location"] = redirect_target
-            return self.parent.error(
-                "http",
-                req,
-                io.BytesIO(b""),
-                302,
-                "Found",
-                hdrs,
-            )
+    class FakeResp:
+        def __init__(self) -> None:
+            self.status = 302
 
-    class FakeHTTPHandler(urllib.request.HTTPHandler):
-        def http_open(self, req: urllib.request.Request) -> Any:
-            observed_requests.append((req.full_url, dict(req.header_items())))
-            raise AssertionError("HTTP downgrade target must never be contacted")
+        def getheaders(self) -> list[tuple[str, str]]:
+            return [("Location", redirect_target)]
 
-    def fake_build_opener(*handlers: Any) -> urllib.request.OpenerDirector:
-        return real_build_opener(FakeRedirectHTTPSHandler(), FakeHTTPHandler(), *handlers)
+        def read(self, amt: int = -1) -> bytes:
+            return b""
 
-    monkeypatch.setattr(urllib.request, "build_opener", fake_build_opener)
+    class FakeConn:
+        sock = None
+
+        def __init__(self, host: str, port: int, timeout: float) -> None:
+            self._host = host
+            self._port = port
+
+        def request(
+            self,
+            method: str,
+            url: str,
+            body: bytes | None = None,
+            headers: dict[str, str] | None = None,
+        ) -> None:
+            observed.append((self._host, self._port, url, dict(headers or {})))
+
+        def getresponse(self) -> FakeResp:
+            return FakeResp()
+
+        def close(self) -> None:
+            pass
 
     gem_req = GeminiHttpRequest(
         method="GET",
@@ -391,26 +400,188 @@ def test_default_transport_blocks_disallowed_redirects_without_forwarding_key(
         timeout_seconds=5.0,
     )
     with pytest.raises(ProviderResponseError, match="Blocked redirect") as exc_info:
-        _default_transport(gem_req)
+        _default_transport(gem_req, connection_factory=FakeConn)  # type: ignore[arg-type]
 
     assert exc_info.value.retryable is False
     assert TEST_SECRET_PLACEHOLDER not in str(exc_info.value)
-    assert len(observed_requests) == 1
-    assert observed_requests[0][0].startswith("https://generativelanguage.googleapis.com/")
+    assert len(observed) == 1
+    assert observed[0][0] == "generativelanguage.googleapis.com"
+    assert observed[0][1] == 443
 
 
 def test_same_origin_https_redirect_is_allowed() -> None:
-    origin_url = "https://generativelanguage.googleapis.com/v1beta/models/a"
-    target_url = "https://generativelanguage.googleapis.com/v1beta/models/b"
-    handler = _SameOriginHTTPSRedirectHandler(_origin(origin_url), "gemini")
-    req = urllib.request.Request(
-        origin_url,
-        headers={"x-goog-api-key": TEST_SECRET_PLACEHOLDER},
+    observed_paths: list[str] = []
+
+    class FakeResp:
+        def __init__(self, status: int, headers: list[tuple[str, str]], data: bytes) -> None:
+            self.status = status
+            self._headers = headers
+            self._buf = io.BytesIO(data)
+
+        def getheaders(self) -> list[tuple[str, str]]:
+            return self._headers
+
+        def read(self, amt: int = -1) -> bytes:
+            return self._buf.read(amt)
+
+    class FakeConn:
+        sock = None
+
+        def __init__(self, host: str, port: int, timeout: float) -> None:
+            assert host == "generativelanguage.googleapis.com"
+            assert port == 443
+
+        def request(
+            self,
+            method: str,
+            url: str,
+            body: bytes | None = None,
+            headers: dict[str, str] | None = None,
+        ) -> None:
+            observed_paths.append(url)
+
+        def getresponse(self) -> FakeResp:
+            if len(observed_paths) == 1:
+                return FakeResp(
+                    302,
+                    [("Location", "https://generativelanguage.googleapis.com/v1beta/models/b")],
+                    b"",
+                )
+            return FakeResp(200, [], b'{"name": "models/b"}')
+
+        def close(self) -> None:
+            pass
+
+    gem_req = GeminiHttpRequest(
         method="GET",
+        url="https://generativelanguage.googleapis.com/v1beta/models/a",
+        headers={"x-goog-api-key": TEST_SECRET_PLACEHOLDER},
+        body=None,
+        timeout_seconds=5.0,
     )
-    redirected = handler.redirect_request(req, io.BytesIO(b""), 302, "Found", Message(), target_url)
-    assert redirected is not None
-    assert redirected.full_url == target_url
+    resp = _default_transport(gem_req, connection_factory=FakeConn)  # type: ignore[arg-type]
+    assert resp.status_code == 200
+    assert observed_paths == ["/v1beta/models/a", "/v1beta/models/b"]
+
+
+def test_default_transport_cancels_inflight_real_tcp_socket_promptly() -> None:
+    request_received = threading.Event()
+    release_server = threading.Event()
+
+    class SlowHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            content_len = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(content_len)
+            request_received.set()
+            release_server.wait(timeout=10.0)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+    port = server.server_address[1]
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+
+    try:
+        provider = GeminiProvider(
+            api_key=SecretStr(TEST_SECRET_PLACEHOLDER),
+            base_url=f"https://127.0.0.1:{port}/v1beta",
+            connection_factory=lambda host, p, timeout: http.client.HTTPConnection(
+                host, p, timeout=timeout
+            ),
+        )
+        token = CancellationToken()
+        outcome: list[BaseException] = []
+
+        def run_call() -> None:
+            try:
+                provider.execute_cancellable(_make_request(), token)
+            except BaseException as exc:
+                outcome.append(exc)
+
+        worker = threading.Thread(target=run_call)
+        worker.start()
+        assert request_received.wait(timeout=5.0)
+
+        cancel_started = time.perf_counter()
+        token.cancel()
+        worker.join(timeout=3.0)
+        elapsed = time.perf_counter() - cancel_started
+
+        assert not worker.is_alive(), "In-flight socket read did not stop promptly on cancel()"
+        assert elapsed < 2.0
+        assert len(outcome) == 1
+        assert isinstance(outcome[0], ProviderCancelledError)
+        assert outcome[0].retryable is False
+        assert TEST_SECRET_PLACEHOLDER not in str(outcome[0])
+    finally:
+        release_server.set()
+        server.shutdown()
+        server.server_close()
+
+
+def test_default_https_transport_cancels_stalled_tls_handshake_promptly() -> None:
+    """M1A-CANCEL-001: real HTTPSConnection stalled in TLS handshake cancels promptly."""
+    accepted = threading.Event()
+    release_server = threading.Event()
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+
+    def stall_tls_server() -> None:
+        try:
+            conn, _addr = listener.accept()
+            try:
+                accepted.set()
+                # Never reply with TLS ServerHello; hold connection open.
+                release_server.wait(timeout=10.0)
+            finally:
+                conn.close()
+        except OSError:
+            pass
+
+    server_thread = threading.Thread(target=stall_tls_server, daemon=True)
+    server_thread.start()
+    baseline_threads = threading.active_count()
+
+    try:
+        # Uses the real default HTTPSConnection factory (no HTTPConnection override).
+        provider = GeminiProvider(
+            api_key=SecretStr(TEST_SECRET_PLACEHOLDER),
+            base_url=f"https://127.0.0.1:{port}/v1beta",
+            timeout_seconds=30.0,
+        )
+        token = CancellationToken()
+        outcome: list[BaseException] = []
+
+        def run_call() -> None:
+            try:
+                provider.execute_cancellable(_make_request(), token)
+            except BaseException as exc:
+                outcome.append(exc)
+
+        worker = threading.Thread(target=run_call)
+        worker.start()
+        assert accepted.wait(timeout=5.0), "Client did not establish TCP connection to listener"
+
+        cancel_started = time.perf_counter()
+        token.cancel()
+        worker.join(timeout=2.0)
+        elapsed = time.perf_counter() - cancel_started
+
+        assert not worker.is_alive(), "Worker still stalled in TLS handshake after cancel()"
+        assert elapsed < 2.0
+        assert len(outcome) == 1
+        assert isinstance(outcome[0], ProviderCancelledError)
+        assert outcome[0].retryable is False
+        assert TEST_SECRET_PLACEHOLDER not in str(outcome[0])
+        assert threading.active_count() <= baseline_threads
+    finally:
+        release_server.set()
+        listener.close()
+        server_thread.join(timeout=2.0)
 
 
 @pytest.mark.parametrize(

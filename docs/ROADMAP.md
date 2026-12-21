@@ -88,8 +88,8 @@
 - [x] Add `autofoundry doctor --provider {mock,gemini} [--live]` separating config validation from read-only live connectivity checks (no user prompts or tools; **live Gemini API check not yet executed**).
 - [x] Implement explicit missing-usage accounting (`usage: None`, `usage_missing: True`, `get_task_usage_summary()`), structured retryable-vs-fatal `ProviderError` subclasses, and bounded `RetryPolicy`.
 - [x] Enforce full 4-field M1-A Provider Contract Preflight checks (`response.request_id == request.request_id`, `response.provider_name == invoked_adapter.name`, `response.model_name == invoked_adapter.model_name`, `response.agent_result.role == request.role`).
-- [ ] Implement true in-flight HTTP cancellation (async `execute_async` / abortable transport) — current synchronous `urllib.request.urlopen` cannot cancel an in-flight socket read via `asyncio.CancelledError` (`AUD-011`).
-- [ ] Implement remaining official API adapters (`OpenAIProvider`, `AnthropicProvider`), official cloud IAM/ADC wiring, and streaming contracts.
+- [x] Implement real end-to-end in-flight HTTP cancellation via `CancellationToken`, `CancellableProviderAdapter`, non-blocking TCP `connect_ex`, non-blocking TLS `do_handshake()`, and `select.select` socket polling (`docs/adr/0006-synchronous-abortable-http-cancellation.md`; verified offline on Windows for stalled TLS handshake and in-flight response waits; `socket.getaddrinfo` DNS lookup remains synchronous).
+- [ ] Implement remaining official API adapters (`OpenAIProvider`, `AnthropicProvider`), official cloud IAM/ADC wiring, and streaming/async contracts (`AUD-011`).
 - [ ] Implement per-role model configuration & routing (`architect`, `developer`, `reviewer`) with `cross_family` validation (ensuring Reviewer family != Developer family).
 - [ ] Add externalized deployment pricing catalog for cost estimation (no hardcoded pricing).
 - [ ] Add forward SQLite schema migration runner (`schema_migrations` v1 -> v2+) with atomic task execution leases (`active_lease_id`, `lease_owner`, `lease_expires_at`) fencing `provider.execute()` and response persistence (`AUD-018`), plus UTC datetime normalization (`AUD-012`).

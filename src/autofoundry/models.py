@@ -97,7 +97,7 @@ class ProviderFailureMetadata(BaseModel):
     retryable: bool = False
     error_code: str = Field(default="provider_error", min_length=1)
     status_code: int | None = None
-    attempts: int = Field(default=1, ge=1)
+    attempts: int = Field(default=1, ge=0)
 
 
 class ProviderConnectivityReport(BaseModel):

@@ -37,6 +37,8 @@ from autofoundry.models import (
 )
 from autofoundry.orchestrator import Orchestrator
 from autofoundry.providers import (
+    CancellableProviderAdapter,
+    CancellationToken,
     GeminiProvider,
     MockProvider,
     ProviderAdapter,
@@ -58,6 +60,8 @@ __all__ = [
     "AuthorizationError",
     "AuthorizationResult",
     "AutoFoundryError",
+    "CancellableProviderAdapter",
+    "CancellationToken",
     "ConcurrentModificationError",
     "ConfigError",
     "EventType",

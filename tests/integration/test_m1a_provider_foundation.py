@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
+import http.server
 import json
 import sqlite3
+import threading
+import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import SecretStr
@@ -13,10 +18,12 @@ from pydantic import SecretStr
 from autofoundry import (
     AgentResult,
     AgentRole,
+    CancellationToken,
     EventType,
     GeminiProvider,
     Orchestrator,
     ProviderAuthenticationError,
+    ProviderCancelledError,
     ProviderConnectionError,
     ProviderError,
     ProviderRequest,
@@ -319,3 +326,129 @@ def test_cli_doctor_gemini_config_only_and_missing_key(
     assert out_cfg["provider_diagnostic"]["live_checked"] is False
     assert out_cfg["provider_diagnostic"]["live_connected"] is None
     assert out_cfg["provider_diagnostic"]["status"] == "config_only"
+
+
+def test_end_to_end_inflight_gemini_cancellation_and_store_health(tmp_path: Path) -> None:
+    store, _ = _setup_planning_task(tmp_path, "e2e_cancel.db", "cancel-live-1")
+    request_received = threading.Event()
+    release_server = threading.Event()
+    request_count = 0
+
+    class HangingHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            nonlocal request_count
+            request_count += 1
+            content_len = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(content_len)
+            request_received.set()
+            release_server.wait(timeout=10.0)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HangingHandler)
+    port = server.server_address[1]
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+
+    try:
+        gemini = GeminiProvider(
+            api_key=SecretStr(TEST_SECRET_PLACEHOLDER),
+            base_url=f"https://127.0.0.1:{port}/v1beta",
+            connection_factory=lambda host, p, timeout: http.client.HTTPConnection(
+                host, p, timeout=timeout
+            ),
+        )
+        orch = Orchestrator(
+            store,
+            providers={"gemini": gemini},
+            retry_policy=RetryPolicy(max_attempts=3, backoff_seconds=0.0),
+        )
+        token = CancellationToken()
+        outcome: list[BaseException] = []
+
+        def run_step() -> None:
+            try:
+                orch.execute_provider_step(
+                    "cancel-live-1",
+                    AgentRole.ARCHITECT,
+                    "Plan",
+                    provider_name="gemini",
+                    cancel_token=token,
+                )
+            except BaseException as exc:
+                outcome.append(exc)
+
+        worker = threading.Thread(target=run_step)
+        worker.start()
+        assert request_received.wait(timeout=5.0)
+
+        cancel_started = time.perf_counter()
+        token.cancel()
+        worker.join(timeout=3.0)
+        elapsed = time.perf_counter() - cancel_started
+
+        assert not worker.is_alive()
+        assert elapsed < 2.0
+        assert len(outcome) == 1
+        assert isinstance(outcome[0], ProviderCancelledError)
+        assert outcome[0].retryable is False
+        assert request_count == 1  # non-retryable: no retry dispatched
+
+        assert orch.get_task("cancel-live-1").state == WorkflowState.PLANNING
+        events = orch.get_history("cancel-live-1")
+        failed = [e for e in events if e.event_type == EventType.PROVIDER_FAILED]
+        assert len(failed) == 1
+        assert failed[0].payload["failure"]["error_code"] == "cancelled"
+        assert failed[0].payload["failure"]["retryable"] is False
+        assert failed[0].payload["failure"]["attempts"] == 1
+        assert not any(e.event_type == EventType.AGENT_RESULT_RECORDED for e in events)
+        assert orch.get_task_token_usage("cancel-live-1").total_tokens == 0
+        assert orch.get_task_usage_summary("cancel-live-1")["recorded_results"] == 0
+
+        # SQLite store remains completely healthy after cancellation.
+        next_task = orch.transition_task("cancel-live-1", WorkflowState.AWAITING_APPROVAL)
+        assert next_task.state == WorkflowState.AWAITING_APPROVAL
+    finally:
+        release_server.set()
+        server.shutdown()
+        server.server_close()
+        store.close()
+
+
+def test_pre_cancelled_token_skips_dispatch_and_records_zero_attempts(tmp_path: Path) -> None:
+    store, _ = _setup_planning_task(tmp_path, "pre_cancel.db", "prec-1")
+    try:
+        called = 0
+
+        class NeverCallAdapter:
+            name = "never"
+            model_name = "never-v1"
+
+            def execute(self, request: ProviderRequest) -> ProviderResponse:
+                nonlocal called
+                called += 1
+                raise AssertionError("Adapter must not execute when token is already cancelled")
+
+        token = CancellationToken()
+        token.cancel()
+        orch = Orchestrator(store, providers={"never": NeverCallAdapter()})
+        with pytest.raises(ProviderCancelledError):
+            orch.execute_provider_step(
+                "prec-1",
+                AgentRole.ARCHITECT,
+                "Plan",
+                provider_name="never",
+                cancel_token=token,
+            )
+        assert called == 0
+        assert orch.get_task("prec-1").state == WorkflowState.PLANNING
+        failed = [
+            e for e in orch.get_history("prec-1") if e.event_type == EventType.PROVIDER_FAILED
+        ]
+        assert len(failed) == 1
+        assert failed[0].payload["failure"]["error_code"] == "cancelled"
+        assert failed[0].payload["failure"]["retryable"] is False
+        assert failed[0].payload["failure"]["attempts"] == 0
+    finally:
+        store.close()

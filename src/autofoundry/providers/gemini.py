@@ -7,12 +7,19 @@ authentication (never query-string keys, never Antigravity/browser/OAuth scrapin
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import errno
+import http.client
 import json
+import os
 import re
+import select
+import socket
+import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -35,10 +42,22 @@ from autofoundry.models import (
     ProviderResponse,
     TokenUsage,
 )
+from autofoundry.providers.base import CancellationToken
 from autofoundry.security import redact_text
 
 _DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_MAX_REDIRECTS = 5
+_READ_CHUNK_BYTES = 65536
+_CANCEL_POLL_SECONDS = 0.05
+_CONNECT_IN_PROGRESS: frozenset[int] = frozenset(
+    {
+        errno.EINPROGRESS,
+        errno.EWOULDBLOCK,
+        errno.EALREADY,
+        10035,  # WSAEWOULDBLOCK on Windows Winsock
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -81,72 +100,439 @@ def _origin(url: str) -> tuple[str, str, int | None]:
     return (scheme, host, port)
 
 
-class _SameOriginHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Restrict redirects to the exact same HTTPS origin so API keys cannot leak."""
+ConnectionFactory = Callable[[str, int, float], http.client.HTTPConnection]
 
-    def __init__(self, allowed_origin: tuple[str, str, int | None], provider_name: str) -> None:
-        super().__init__()
-        self._allowed_origin = allowed_origin
-        self._provider_name = provider_name
 
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        resolved = urllib.parse.urljoin(req.full_url, newurl)
-        target_origin = _origin(resolved)
-        if target_origin[0] != "https" or target_origin != self._allowed_origin:
-            raise _DisallowedRedirectError(
-                self._provider_name,
-                "Blocked redirect leaving the allowed HTTPS origin.",
-                status_code=code,
-            )
-        return super().redirect_request(req, fp, code, msg, headers, resolved)
+def _default_connection_factory(host: str, port: int, timeout: float) -> http.client.HTTPConnection:
+    return http.client.HTTPSConnection(
+        host,
+        port,
+        timeout=timeout,
+        context=ssl.create_default_context(),
+    )
+
+
+def _wait_for_readable(
+    sock: socket.socket,
+    *,
+    deadline: float,
+    timeout_seconds: float,
+    provider_name: str,
+    cancel_token: CancellationToken | None,
+) -> None:
+    """Wait until ``sock`` is readable, honouring cancellation and total deadline.
+
+    Polling with ``select.select`` in short slices guarantees prompt cancellation
+    even on Windows Winsock where ``shutdown(SHUT_RDWR)`` does not always wake an
+    already-blocked ``recv_into`` call on a loopback socket.
+    """
+    while True:
+        if cancel_token is not None and cancel_token.is_cancelled:
+            raise ProviderCancelledError(provider_name, "Gemini request cancelled.")
+        if isinstance(sock, ssl.SSLSocket) and sock.pending() > 0:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"Timed out after {timeout_seconds}s")
+        poll_timeout = (
+            min(remaining, _CANCEL_POLL_SECONDS) if cancel_token is not None else remaining
+        )
+        try:
+            readable, _, _ = select.select([sock], [], [], poll_timeout)
+        except (OSError, ValueError) as exc:
+            if cancel_token is not None and cancel_token.is_cancelled:
+                raise ProviderCancelledError(provider_name, "Gemini request cancelled.") from exc
+            raise
+        if readable:
+            return
+
+
+def _shutdown_and_close_socket(sock: socket.socket) -> None:
+    """Shutdown both directions on an OS socket to immediately unblock active I/O."""
+    with contextlib.suppress(OSError):
+        sock.shutdown(socket.SHUT_RDWR)
+    with contextlib.suppress(OSError):
+        sock.close()
+
+
+class _AbortHandle:
+    """Thread-safe holder retaining the live socket across http.client transitions."""
+
+    def __init__(self, conn: http.client.HTTPConnection) -> None:
+        self._lock = threading.Lock()
+        self._conn = conn
+        self._sock: socket.socket | None = None
+        self._aborted = False
+        self._abort_enabled = False
+
+    def attach_socket(self, sock: socket.socket | None) -> None:
+        if sock is None:
+            return
+        with self._lock:
+            self._sock = sock
+            should_abort = self._aborted and self._abort_enabled
+        if should_abort:
+            _shutdown_and_close_socket(sock)
+
+    def enable_abort(self) -> None:
+        """Allow cross-thread socket close after non-blocking connection setup.
+
+        TCP connect and TLS handshake poll the cancellation token themselves.
+        Closing an ``SSLSocket`` from the cancelling thread while
+        ``do_handshake()`` is active can invalidate the Windows socket handle
+        inside the OpenSSL call, so those phases keep socket ownership on the
+        worker thread. Once setup completes, blocking request writes and reads
+        use this abort callback to wake promptly.
+        """
+        with self._lock:
+            self._abort_enabled = True
+            should_abort = self._aborted
+            sock = self._sock if self._sock is not None else self._conn.sock
+            conn = self._conn
+        if should_abort:
+            if sock is not None:
+                _shutdown_and_close_socket(sock)
+            with contextlib.suppress(OSError):
+                conn.close()
+
+    def abort(self) -> None:
+        with self._lock:
+            self._aborted = True
+            should_abort = self._abort_enabled
+            sock = self._sock if self._sock is not None else self._conn.sock
+            conn = self._conn
+        if should_abort:
+            if sock is not None:
+                _shutdown_and_close_socket(sock)
+            with contextlib.suppress(OSError):
+                conn.close()
+
+
+def _connect_tcp_cancellable(
+    host: str,
+    port: int,
+    *,
+    deadline: float,
+    timeout_seconds: float,
+    provider_name: str,
+    cancel_token: CancellationToken,
+    abort_handle: _AbortHandle,
+) -> socket.socket:
+    """Open a TCP socket using non-blocking ``connect_ex`` + ``select`` polling.
+
+    Note: ``socket.getaddrinfo`` itself is synchronous OS DNS resolution and
+    cannot be interrupted mid-lookup without an external async resolver.
+    """
+    if cancel_token.is_cancelled:
+        raise ProviderCancelledError(provider_name, "Gemini request cancelled.")
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    last_err: OSError | None = None
+    for family, socktype, proto, _canonname, sockaddr in infos:
+        if cancel_token.is_cancelled:
+            raise ProviderCancelledError(provider_name, "Gemini request cancelled.")
+        raw_sock = socket.socket(family, socktype, proto)
+        abort_handle.attach_socket(raw_sock)
+        try:
+            raw_sock.setblocking(False)
+            err = raw_sock.connect_ex(sockaddr)
+            if err != 0 and err not in _CONNECT_IN_PROGRESS:
+                raise OSError(err, os.strerror(err))
+            if err != 0:
+                while True:
+                    if cancel_token.is_cancelled:
+                        raise ProviderCancelledError(provider_name, "Gemini request cancelled.")
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"Timed out after {timeout_seconds}s")
+                    poll = min(remaining, _CANCEL_POLL_SECONDS)
+                    try:
+                        _r, writable, exceptional = select.select([], [raw_sock], [raw_sock], poll)
+                    except (OSError, ValueError) as exc:
+                        if cancel_token.is_cancelled:
+                            raise ProviderCancelledError(
+                                provider_name, "Gemini request cancelled."
+                            ) from exc
+                        raise
+                    if writable or exceptional:
+                        so_err = raw_sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                        if so_err != 0:
+                            raise OSError(so_err, os.strerror(so_err))
+                        break
+            return raw_sock
+        except ProviderCancelledError:
+            _shutdown_and_close_socket(raw_sock)
+            raise
+        except TimeoutError:
+            _shutdown_and_close_socket(raw_sock)
+            raise
+        except OSError as exc:
+            _shutdown_and_close_socket(raw_sock)
+            last_err = exc
+    if last_err is not None:
+        raise last_err
+    raise OSError(f"No addresses found for {host}:{port}")
+
+
+def _tls_handshake_cancellable(
+    raw_sock: socket.socket,
+    *,
+    host: str,
+    context: ssl.SSLContext,
+    deadline: float,
+    timeout_seconds: float,
+    provider_name: str,
+    cancel_token: CancellationToken,
+    abort_handle: _AbortHandle,
+) -> ssl.SSLSocket:
+    """Complete a non-blocking TLS handshake while polling ``cancel_token``."""
+    tls_sock = context.wrap_socket(
+        raw_sock,
+        server_hostname=host,
+        do_handshake_on_connect=False,
+    )
+    abort_handle.attach_socket(tls_sock)
+    while True:
+        if cancel_token.is_cancelled:
+            _shutdown_and_close_socket(tls_sock)
+            raise ProviderCancelledError(provider_name, "Gemini request cancelled.")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _shutdown_and_close_socket(tls_sock)
+            raise TimeoutError(f"Timed out after {timeout_seconds}s")
+        poll = min(remaining, _CANCEL_POLL_SECONDS)
+        try:
+            tls_sock.do_handshake()
+            return tls_sock
+        except ssl.SSLWantReadError:
+            try:
+                select.select([tls_sock], [], [], poll)
+            except (OSError, ValueError) as exc:
+                if cancel_token.is_cancelled:
+                    _shutdown_and_close_socket(tls_sock)
+                    raise ProviderCancelledError(
+                        provider_name, "Gemini request cancelled."
+                    ) from exc
+                _shutdown_and_close_socket(tls_sock)
+                raise
+        except ssl.SSLWantWriteError:
+            try:
+                select.select([], [tls_sock], [], poll)
+            except (OSError, ValueError) as exc:
+                if cancel_token.is_cancelled:
+                    _shutdown_and_close_socket(tls_sock)
+                    raise ProviderCancelledError(
+                        provider_name, "Gemini request cancelled."
+                    ) from exc
+                _shutdown_and_close_socket(tls_sock)
+                raise
+        except BaseException:
+            _shutdown_and_close_socket(tls_sock)
+            if cancel_token.is_cancelled:
+                raise ProviderCancelledError(provider_name, "Gemini request cancelled.") from None
+            raise
+
+
+def _connect_connection_cancellable(
+    conn: http.client.HTTPConnection,
+    *,
+    deadline: float,
+    timeout_seconds: float,
+    provider_name: str,
+    cancel_token: CancellationToken,
+    abort_handle: _AbortHandle,
+) -> None:
+    """Connect an ``HTTPConnection`` / ``HTTPSConnection`` without blocking cancellation."""
+    raw_sock = _connect_tcp_cancellable(
+        conn.host,
+        conn.port,
+        deadline=deadline,
+        timeout_seconds=timeout_seconds,
+        provider_name=provider_name,
+        cancel_token=cancel_token,
+        abort_handle=abort_handle,
+    )
+    if isinstance(conn, http.client.HTTPSConnection):
+        context = getattr(conn, "_context", None) or ssl.create_default_context()
+        active_sock: socket.socket = _tls_handshake_cancellable(
+            raw_sock,
+            host=conn.host,
+            context=context,
+            deadline=deadline,
+            timeout_seconds=timeout_seconds,
+            provider_name=provider_name,
+            cancel_token=cancel_token,
+            abort_handle=abort_handle,
+        )
+    else:
+        active_sock = raw_sock
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        _shutdown_and_close_socket(active_sock)
+        raise TimeoutError(f"Timed out after {timeout_seconds}s")
+    active_sock.setblocking(True)
+    active_sock.settimeout(remaining)
+    conn.sock = active_sock
+    abort_handle.attach_socket(active_sock)
 
 
 def _default_transport(
     req: GeminiHttpRequest,
     *,
     provider_name: str = "gemini",
+    cancel_token: CancellationToken | None = None,
+    connection_factory: ConnectionFactory | None = None,
 ) -> GeminiHttpResponse:
-    """Execute HTTPS requests using stdlib urllib with same-origin redirect restriction.
+    """Execute HTTPS requests using abortable ``http.client`` connections.
 
-    Note: ``urllib.request`` is synchronous and blocking; Python-level
-    ``asyncio.CancelledError`` does not abort an in-flight ``urlopen`` socket read.
+    Restricts redirects to the exact same HTTPS origin so custom auth headers
+    such as ``x-goog-api-key`` are never forwarded across origins or downgraded.
+    When ``cancel_token`` is supplied, cancelling it immediately shuts down the
+    active OS socket and closes the connection, promptly aborting in-flight I/O.
     """
     allowed_origin = _origin(req.url)
     if allowed_origin[0] != "https":
         raise ProviderResponseError(provider_name, "Gemini API URL must use https://.")
-    url_req = urllib.request.Request(  # noqa: S310 - HTTPS origin validated above
-        req.url,
-        data=req.body,
-        headers=req.headers,
-        method=req.method,
-    )
-    opener = urllib.request.build_opener(
-        _SameOriginHTTPSRedirectHandler(allowed_origin, provider_name)
-    )
-    try:
-        with opener.open(url_req, timeout=req.timeout_seconds) as resp:
-            return GeminiHttpResponse(
-                status_code=int(resp.status),
-                body=resp.read(),
-                headers=dict(resp.headers.items()),
-            )
-    except _DisallowedRedirectError:
-        raise
-    except urllib.error.HTTPError as exc:
-        raw_body = exc.read() if exc.fp is not None else b""
-        return GeminiHttpResponse(
-            status_code=int(exc.code),
-            body=raw_body,
-            headers=dict(exc.headers.items()) if exc.headers else {},
+
+    factory = connection_factory or _default_connection_factory
+    current_url = req.url
+    method = req.method
+    body = req.body
+
+    for _redirect_count in range(_MAX_REDIRECTS + 1):
+        if cancel_token is not None and cancel_token.is_cancelled:
+            raise ProviderCancelledError(provider_name, "Gemini request cancelled before send.")
+
+        parsed = urllib.parse.urlsplit(current_url)
+        host = parsed.hostname
+        port = parsed.port or 443
+        if not host:
+            raise ProviderResponseError(provider_name, "Gemini API URL is missing hostname.")
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+
+        conn = factory(host, port, req.timeout_seconds)
+        abort_handle = _AbortHandle(conn)
+        deadline = time.monotonic() + req.timeout_seconds
+        orig_connect = getattr(conn, "connect", None)
+        if callable(orig_connect):
+
+            def _tracked_connect(
+                _orig: Callable[[], None] = orig_connect,
+                _conn: http.client.HTTPConnection = conn,
+                _handle: _AbortHandle = abort_handle,
+                _deadline: float = deadline,
+            ) -> None:
+                if cancel_token is not None and isinstance(_conn, http.client.HTTPConnection):
+                    _connect_connection_cancellable(
+                        _conn,
+                        deadline=_deadline,
+                        timeout_seconds=req.timeout_seconds,
+                        provider_name=provider_name,
+                        cancel_token=cancel_token,
+                        abort_handle=_handle,
+                    )
+                    _handle.enable_abort()
+                    if cancel_token.is_cancelled:
+                        raise ProviderCancelledError(
+                            provider_name,
+                            "Gemini request cancelled after connection setup.",
+                        )
+                    return
+                _orig()
+                _handle.attach_socket(_conn.sock)
+
+            conn.connect = _tracked_connect  # type: ignore[method-assign]
+        unregister = (
+            cancel_token.register(abort_handle.abort)
+            if cancel_token is not None
+            else (lambda: None)
         )
+        try:
+            if cancel_token is not None and cancel_token.is_cancelled:
+                raise ProviderCancelledError(provider_name, "Gemini request cancelled.")
+            conn.request(method, target, body=body, headers=dict(req.headers))
+            active_sock = conn.sock
+            abort_handle.attach_socket(active_sock)
+            if active_sock is not None and cancel_token is not None:
+                _wait_for_readable(
+                    active_sock,
+                    deadline=deadline,
+                    timeout_seconds=req.timeout_seconds,
+                    provider_name=provider_name,
+                    cancel_token=cancel_token,
+                )
+            resp = conn.getresponse()
+            status_code = int(resp.status)
+            headers = dict(resp.getheaders())
+
+            chunks: list[bytes] = []
+            while True:
+                if cancel_token is not None and cancel_token.is_cancelled:
+                    raise ProviderCancelledError(provider_name, "Gemini request cancelled.")
+                if active_sock is not None and cancel_token is not None:
+                    _wait_for_readable(
+                        active_sock,
+                        deadline=deadline,
+                        timeout_seconds=req.timeout_seconds,
+                        provider_name=provider_name,
+                        cancel_token=cancel_token,
+                    )
+                chunk = resp.read(_READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            raw_body = b"".join(chunks)
+        except ProviderCancelledError:
+            raise
+        except TimeoutError as exc:
+            if cancel_token is not None and cancel_token.is_cancelled:
+                raise ProviderCancelledError(provider_name, "Gemini request cancelled.") from exc
+            raise ProviderTimeoutError(
+                provider_name,
+                f"Gemini request timed out after {req.timeout_seconds}s: {redact_text(str(exc))}",
+            ) from exc
+        except (OSError, http.client.HTTPException) as exc:
+            if cancel_token is not None and cancel_token.is_cancelled:
+                raise ProviderCancelledError(provider_name, "Gemini request cancelled.") from exc
+            raise ProviderConnectionError(
+                provider_name,
+                f"Failed to connect to Gemini API: {redact_text(str(exc))}",
+            ) from exc
+        finally:
+            unregister()
+            with contextlib.suppress(OSError):
+                conn.close()
+
+        if cancel_token is not None and cancel_token.is_cancelled:
+            raise ProviderCancelledError(provider_name, "Gemini request cancelled.")
+
+        location = next(
+            (v for k, v in headers.items() if k.lower() == "location"),
+            None,
+        )
+        if status_code in {301, 302, 303, 307, 308} and location:
+            resolved = urllib.parse.urljoin(current_url, location)
+            target_origin = _origin(resolved)
+            if target_origin[0] != "https" or target_origin != allowed_origin:
+                raise _DisallowedRedirectError(
+                    provider_name,
+                    "Blocked redirect leaving the allowed HTTPS origin.",
+                    status_code=status_code,
+                )
+            current_url = resolved
+            if status_code == 303:
+                method = "GET"
+                body = None
+            continue
+
+        return GeminiHttpResponse(
+            status_code=status_code,
+            body=raw_body,
+            headers=headers,
+        )
+
+    raise ProviderResponseError(provider_name, "Too many redirects from Gemini API.")
 
 
 def _extract_error_message(body: bytes, status_code: int) -> str:
@@ -206,16 +592,23 @@ class GeminiProvider:
         base_url: str = _DEFAULT_BASE_URL,
         timeout_seconds: float = 30.0,
         transport: GeminiTransport | None = None,
+        connection_factory: ConnectionFactory | None = None,
     ) -> None:
         self._name = provider_name
         self._model_name = model_name.strip()
         self._api_key = api_key
         self._base_url = base_url.rstrip("/")
         self._timeout_seconds = timeout_seconds
+        self._connection_factory = connection_factory
+        self._custom_transport = transport
         self._transport: GeminiTransport = (
             transport
             if transport is not None
-            else lambda req: _default_transport(req, provider_name=self._name)
+            else lambda req: _default_transport(
+                req,
+                provider_name=self._name,
+                connection_factory=self._connection_factory,
+            )
         )
 
     def __repr__(self) -> str:
@@ -248,9 +641,23 @@ class GeminiProvider:
             return None, "GEMINI_API_KEY credential is empty."
         return secret, None
 
-    def _send(self, req: GeminiHttpRequest) -> GeminiHttpResponse:
+    def _send(
+        self,
+        req: GeminiHttpRequest,
+        *,
+        cancel_token: CancellationToken | None = None,
+    ) -> GeminiHttpResponse:
         try:
-            return self._transport(req)
+            if self._custom_transport is None:
+                return _default_transport(
+                    req,
+                    provider_name=self._name,
+                    cancel_token=cancel_token,
+                    connection_factory=self._connection_factory,
+                )
+            if cancel_token is not None and cancel_token.is_cancelled:
+                raise ProviderCancelledError(self._name, "Gemini request cancelled.")
+            return self._custom_transport(req)
         except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
             raise
         except TimeoutError as exc:
@@ -437,6 +844,23 @@ class GeminiProvider:
 
     def execute(self, request: ProviderRequest) -> ProviderResponse:
         """Execute a structured request against Gemini ``generateContent``."""
+        return self._execute_with_cancel(request, cancel_token=None)
+
+    def execute_cancellable(
+        self,
+        request: ProviderRequest,
+        cancel_token: CancellationToken,
+    ) -> ProviderResponse:
+        """Execute a structured request with real socket-level cancellation support."""
+        return self._execute_with_cancel(request, cancel_token=cancel_token)
+
+    def _execute_with_cancel(
+        self,
+        request: ProviderRequest,
+        *,
+        cancel_token: CancellationToken | None,
+    ) -> ProviderResponse:
+        """Internal Gemini execution shared by ``execute`` and ``execute_cancellable``."""
         secret, config_err = self._validate_config()
         if config_err is not None or secret is None:
             raise ProviderAuthenticationError(
@@ -476,7 +900,7 @@ class GeminiProvider:
             timeout_seconds=timeout,
         )
         started = time.perf_counter()
-        resp = self._send(req)
+        resp = self._send(req, cancel_token=cancel_token)
         latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
 
         if resp.status_code != 200:
