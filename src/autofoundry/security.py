@@ -60,6 +60,35 @@ _SAFE_TOKEN_COUNTER_KEYS = frozenset(
 )
 
 
+_UNTRUSTED_TAG_NAME = "untrusted_input"
+_UNTRUSTED_TAG_PATTERN = re.compile(
+    r"(?is)(?P<open><|&#0*60;?|&#[xX]0*3[cC];?)"
+    r"\s*(?:/|&#0*47;?|&#[xX]0*2[fF];?)?\s*"
+    r"untrusted_input\b"
+)
+
+
+def escape_untrusted_input(text: str) -> str:
+    """Escape embedded ``<untrusted_input>`` / ``</untrusted_input>`` tag variants.
+
+    Neutralizes mixed-case, whitespace, and numeric HTML-entity variants (e.g.
+    ``</UNTRUSTED_INPUT>``, ``< / untrusted_input >``, ``</\\tuntrusted_input\\n>``,
+    ``&#60;/untrusted_input&#62;``, ``&#x3c;&#x2f;untrusted_input>``) by replacing
+    the leading opener with ``&lt;`` so untrusted content cannot terminate or
+    imitate the outer wrapper while remaining readable and valid inside JSON.
+    """
+    return _UNTRUSTED_TAG_PATTERN.sub(
+        lambda match: f"&lt;{match.group(0)[len(match.group('open')) :]}",
+        text,
+    )
+
+
+def wrap_untrusted_input(content: str) -> str:
+    """Escape embedded wrapper tags and enclose ``content`` in ``<untrusted_input>``."""
+    safe_content = escape_untrusted_input(content)
+    return f"<{_UNTRUSTED_TAG_NAME}>\n{safe_content}\n</{_UNTRUSTED_TAG_NAME}>"
+
+
 def is_sensitive_key(key: str) -> bool:
     """Return True when a mapping key name denotes a secret or credential."""
     normalized = key.strip().lower().replace("-", "_")

@@ -43,7 +43,12 @@ from autofoundry.providers.base import (
     ProviderDiagnostics,
     RetryPolicy,
 )
-from autofoundry.security import RedactingLogFilter, redact_text, redact_value
+from autofoundry.security import (
+    RedactingLogFilter,
+    redact_text,
+    redact_value,
+    wrap_untrusted_input,
+)
 from autofoundry.state_machine import (
     ALLOWED_TRANSITIONS,
     RETRY_TRANSITIONS,
@@ -754,15 +759,16 @@ class Orchestrator:
 
         safe_focus = redact_text(prompt.strip()) if prompt and prompt.strip() else ""
         focus_block = f"\nAdditional planning focus:\n{safe_focus}\n" if safe_focus else ""
+        untrusted_body = (
+            f"Task ID: {redact_text(task.task_id)}\n"
+            f"Title: {redact_text(task.title)}\n"
+            f"Description: {redact_text(task.description)}"
+            f"{focus_block}"
+        )
         planning_prompt = (
             "Create a single concise software engineering plan for the task below. "
             "Do not claim to execute code, shell commands, or file edits.\n\n"
-            "<untrusted_input>\n"
-            f"Task ID: {task.task_id}\n"
-            f"Title: {task.title}\n"
-            f"Description: {task.description}\n"
-            f"{focus_block}"
-            "</untrusted_input>"
+            f"{wrap_untrusted_input(untrusted_body)}"
         )
         system_instruction = (
             "You are the ARCHITECT role for Kerno. Return exactly one valid JSON object "
@@ -853,28 +859,21 @@ class Orchestrator:
             if not report.config_valid:
                 raise ProviderAuthenticationError(provider.name, report.message)
 
-        plan_excerpt: dict[str, Any] = {
-            "event_id": approved_plan.event_id,
-            "request_id": approved_plan.payload.get("request_id"),
-            "status": approved_plan.payload.get("status"),
-            "summary": approved_plan.payload.get("summary"),
-            "artifacts": approved_plan.payload.get("artifacts", []),
-            "findings": approved_plan.payload.get("findings", []),
-        }
-        safe_plan_json = json.dumps(redact_value(plan_excerpt), indent=2, sort_keys=True)
+        safe_plan_json = self._serialize_event_excerpt(approved_plan)
         safe_focus = redact_text(prompt.strip()) if prompt and prompt.strip() else ""
         focus_block = f"\nAdditional implementation focus:\n{safe_focus}\n" if safe_focus else ""
+        untrusted_body = (
+            f"Task ID: {redact_text(task.task_id)}\n"
+            f"Title: {redact_text(task.title)}\n"
+            f"Description: {redact_text(task.description)}\n"
+            f"Approved Architect Plan:\n{safe_plan_json}"
+            f"{focus_block}"
+        )
         developer_prompt = (
             "Produce a single structured implementation proposal for the approved plan below. "
             "This is a proposal only: you have no shell, filesystem, repository, or tool access, "
             "and must not claim to have edited files, executed commands, or run tests.\n\n"
-            "<untrusted_input>\n"
-            f"Task ID: {task.task_id}\n"
-            f"Title: {task.title}\n"
-            f"Description: {task.description}\n"
-            f"Approved Architect Plan:\n{safe_plan_json}\n"
-            f"{focus_block}"
-            "</untrusted_input>"
+            f"{wrap_untrusted_input(untrusted_body)}"
         )
         system_instruction = (
             "You are the DEVELOPER role for Kerno. Return exactly one valid JSON object "
@@ -967,33 +966,24 @@ class Orchestrator:
                 },
             )
 
-        def _excerpt(evt: TaskEvent) -> dict[str, Any]:
-            return {
-                "event_id": evt.event_id,
-                "request_id": evt.payload.get("request_id"),
-                "status": evt.payload.get("status"),
-                "summary": evt.payload.get("summary"),
-                "artifacts": evt.payload.get("artifacts", []),
-                "findings": evt.payload.get("findings", []),
-            }
-
-        safe_plan_json = json.dumps(redact_value(_excerpt(approved_plan)), indent=2, sort_keys=True)
-        safe_dev_json = json.dumps(redact_value(_excerpt(dev_proposal)), indent=2, sort_keys=True)
+        safe_plan_json = self._serialize_event_excerpt(approved_plan)
+        safe_dev_json = self._serialize_event_excerpt(dev_proposal)
         safe_focus = redact_text(prompt.strip()) if prompt and prompt.strip() else ""
         focus_block = f"\nAdditional review focus:\n{safe_focus}\n" if safe_focus else ""
+        untrusted_body = (
+            f"Task ID: {redact_text(task.task_id)}\n"
+            f"Title: {redact_text(task.title)}\n"
+            f"Description: {redact_text(task.description)}\n"
+            f"Approved Architect Plan:\n{safe_plan_json}\n"
+            f"Developer Proposal:\n{safe_dev_json}"
+            f"{focus_block}"
+        )
         review_prompt = (
             "Independently review the Developer proposal against the approved Architect plan "
             "below and return structured findings. This is a proposal-only review: you have "
             "no shell, filesystem, repository, or tool access. Do not run tests or claim "
             "code was applied or verified.\n\n"
-            "<untrusted_input>\n"
-            f"Task ID: {task.task_id}\n"
-            f"Title: {task.title}\n"
-            f"Description: {task.description}\n"
-            f"Approved Architect Plan:\n{safe_plan_json}\n"
-            f"Developer Proposal:\n{safe_dev_json}\n"
-            f"{focus_block}"
-            "</untrusted_input>"
+            f"{wrap_untrusted_input(untrusted_body)}"
         )
         system_instruction = (
             "You are the REVIEWER role for Kerno. Return exactly one valid JSON object "
@@ -1356,6 +1346,19 @@ class Orchestrator:
                 f"Provider is not registered. Registered providers: [{available}].",
             )
         return provider
+
+    @staticmethod
+    def _serialize_event_excerpt(event: TaskEvent) -> str:
+        """Serialize a redacted excerpt of an accepted agent result event for prompting."""
+        excerpt: dict[str, Any] = {
+            "event_id": event.event_id,
+            "request_id": event.payload.get("request_id"),
+            "status": event.payload.get("status"),
+            "summary": event.payload.get("summary"),
+            "artifacts": event.payload.get("artifacts", []),
+            "findings": event.payload.get("findings", []),
+        }
+        return json.dumps(redact_value(excerpt), indent=2, sort_keys=True)
 
     @staticmethod
     def _new_event_id() -> str:
