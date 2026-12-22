@@ -151,6 +151,23 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional recommended next state to apply via state machine.",
     )
 
+    plan_p = task_sub.add_parser(
+        "plan",
+        help="Run one planning step with an explicit provider and pause for human approval.",
+    )
+    plan_p.add_argument("task_id", help="Task identifier.")
+    plan_p.add_argument(
+        "--provider",
+        required=True,
+        choices=["mock", "gemini", "openai", "anthropic"],
+        help="Explicitly select one configured provider adapter (no automatic routing).",
+    )
+    plan_p.add_argument(
+        "--prompt",
+        default=None,
+        help="Optional additional planning focus for this single ARCHITECT request.",
+    )
+
     mock_p = task_sub.add_parser(
         "run-mock",
         help="Execute an offline workflow cycle using MockProvider.",
@@ -278,6 +295,34 @@ def _handle_task_command(
         )
         return task.model_dump(mode="json")
 
+    if cmd == "plan":
+        task, response = orchestrator.plan_task(
+            args.task_id,
+            provider_name=args.provider,
+            prompt=args.prompt,
+        )
+        awaiting = task.state == WorkflowState.AWAITING_APPROVAL
+        payload: dict[str, Any] = {
+            "task_id": task.task_id,
+            "state": task.state.value,
+            "provider": response.provider_name,
+            "model": response.model_name,
+            "request_id": response.request_id,
+            "raw_response_id": response.raw_response_id,
+            "latency_ms": response.latency_ms,
+            "usage": response.usage.model_dump(mode="json") if response.usage is not None else None,
+            "usage_missing": response.usage is None,
+            "awaiting_human_approval": awaiting,
+            "plan": response.agent_result.model_dump(mode="json"),
+        }
+        if awaiting:
+            payload["next_actions"] = {
+                "approve": f"autofoundry task approve {task.task_id}",
+                "revise": f"autofoundry task reject {task.task_id} --return-to-planning",
+                "reject": f"autofoundry task reject {task.task_id}",
+            }
+        return payload
+
     if cmd == "run-mock":
         return orchestrator.run_mock_lifecycle(args.task_id).model_dump(mode="json")
 
@@ -360,6 +405,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         output = _handle_task_command(args, orchestrator, settings)
         _emit(output, as_json=args.json_output)
+        if (
+            args.command == "task"
+            and args.task_command == "plan"
+            and isinstance(output, dict)
+            and output.get("plan", {}).get("status") == ResultStatus.FAILED.value
+        ):
+            return 1
         return 0
     except (AutoFoundryError, ValueError) as exc:
         print(f"Error: {redact_text(str(exc))}", file=sys.stderr)

@@ -2,7 +2,7 @@
 
 > **Investigation Date:** December 2026  
 > **Policy Rule:** AUTOFOUNDRY must NEVER extract consumer subscription OAuth tokens, circumvent usage caps, reverse-engineer private backend endpoints, build unauthorized OAuth proxies, or expose API keys in source code or logs.  
-> **Foundation Sprint Scope:** Only the abstract `ProviderAdapter` protocol and offline `MockProvider` are implemented in Milestone 0. Real provider adapters are deferred to Milestone 1+.
+> **Current Implementation Status (Kerno — Milestone 1-A In Progress):** Offline-verified adapters are implemented for `MockProvider`, `GeminiProvider`, `OpenAIProvider`, and `AnthropicProvider` behind the shared abortable HTTPS transport (`src/autofoundry/providers/_http.py`). Live API checks against Gemini, OpenAI, and Anthropic have not yet been executed; cloud IAM/ADC wiring and streaming/async contracts remain pending.
 
 ---
 
@@ -108,6 +108,7 @@ To ensure provider credentials and live LLM execution are never exposed to ungua
 - Observed `TokenUsage` tracking (explicit `usage=None` when omitted) and externalized cost accounting *(pricing catalog pending)*.
 - Structured retryable vs. fatal provider error handling (`PROVIDER_FAILED` audit persistence) and bounded `RetryPolicy`.
 - **Provider Contract Preflight Validation (Implemented):** Verifies on every provider response that `response.request_id == request.request_id`, `response.provider_name == invoked_adapter.name`, `response.model_name == invoked_adapter.model_name`, and `response.agent_result.role == request.role`.
+- **Single-Step Planning CLI (Implemented, offline-verified):** `autofoundry task plan <task_id> --provider {mock,gemini,openai,anthropic} [--prompt TEXT]` submits exactly one `ARCHITECT` planning request to the explicitly selected provider, validates and persists the structured `AgentResult`, holds any `IMPLEMENTING` recommendation, and pauses in `AWAITING_APPROVAL` for explicit human `approve` / `reject` (no automatic routing, multi-step loops, code edits, or tools).
 
 ### Milestone 1-B — Controlled Prompt Execution & Security Guardrails
 - Actual user-prompt execution through the multi-role orchestration loop.

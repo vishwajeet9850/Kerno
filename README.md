@@ -4,23 +4,23 @@
 
 Kerno coordinates software engineering work through explicit workflow states, validated data, bounded retries, and an append-only event history. Its aim is to make AI-assisted development observable and reviewable, with clear boundaries around provider access and execution.
 
-The repository is actively building that foundation. It currently includes the deterministic orchestration and persistence core, an offline mock provider, and an official Gemini API adapter. **The autonomous coding loop and unrestricted prompt execution are not implemented.** The Python distribution and import package are still named `autofoundry` while the project is branded Kerno.
+The repository is actively building that foundation. It currently includes the deterministic orchestration and persistence core, an offline mock provider, official Gemini, OpenAI, and Anthropic API adapters, and a single-step planning CLI. **The autonomous coding loop and unrestricted multi-step execution are not implemented.** The Python distribution and import package are still named `autofoundry` while the project is branded Kerno.
 
 ## What Kerno does today
 
 - Models tasks and agent/provider payloads with strict Pydantic v2 schemas.
 - Enforces workflow transitions, approval states, terminal-state rules, and retry limits in a deterministic state machine.
 - Stores task events in an append-only SQLite log and recovers task state after restart.
-- Supports an offline `MockProvider` and an official Gemini REST adapter using API-key header authentication.
-- Validates provider responses and blocks redirects that could send the Gemini API key to another origin.
-- Supports cancellable Gemini TCP/TLS setup and in-flight HTTP requests, with cancellation recorded through the orchestration workflow.
-- Provides a CLI for task management, provider checks, and the offline mock workflow.
+- Supports an offline `MockProvider` and official Gemini, OpenAI, and Anthropic REST adapters using API-key header authentication behind a shared abortable HTTPS transport.
+- Validates provider responses and blocks redirects that could send API keys to another origin.
+- Supports cancellable TCP/TLS setup and in-flight HTTP requests, with cancellation recorded through the orchestration workflow.
+- Provides a CLI for task management, provider checks, single-step planning with human approval, and the offline mock workflow.
 
 ## Project status
 
-**Milestone 1-A is in progress.** The Gemini adapter and provider foundation are implemented, with offline regression coverage. A live Gemini API check has not been run. Other provider adapters, model routing, streaming, and database migration/lease work remain open.
+**Milestone 1-A is in progress.** The Gemini, OpenAI, and Anthropic adapters, provider foundation, and single-step planning CLI are implemented with offline regression coverage. Live API checks against Gemini, OpenAI, and Anthropic have not been run. Cloud IAM/ADC wiring, model routing, streaming, and database migration/lease work remain open.
 
-Kerno does not yet execute arbitrary user prompts as an autonomous coding loop. Prompt-injection defenses and runtime guardrails are part of Milestone 1-B; isolated workspaces and sandboxed code execution are planned for Milestone 2. See the [roadmap](docs/ROADMAP.md) for the full plan and completion state.
+Kerno does not yet execute arbitrary user prompts as an autonomous coding loop. Full prompt-injection defenses, payload-size limits, and runtime guardrails are part of Milestone 1-B; isolated workspaces and sandboxed code execution are planned for Milestone 2. See the [roadmap](docs/ROADMAP.md) for the full plan and completion state.
 
 ## Quickstart
 
@@ -33,22 +33,40 @@ python -m venv .venv
 
 On Windows, run the virtual environment executables directly if PowerShell blocks activation scripts. On Linux or macOS, use `.venv/bin/` executables.
 
-Create and run a task with the offline mock provider:
+Run the single-step planning workflow with the offline mock provider:
+
+1. Create a task:
 
 ```powershell
-.\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task create --title "Foundation check" --description "Verify the deterministic workflow"
-.\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task list
+.\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task create --title "Foundation check" --description "Verify the deterministic planning workflow"
 ```
 
-Then use the task ID printed by `task create`:
+2. Submit a single planning step using the task ID printed by `task create`:
+
+```powershell
+.\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task plan <task_id> --provider mock
+```
+
+The validated plan is persisted and pauses in `AWAITING_APPROVAL` for human review.
+
+3. Inspect the task state and event history:
 
 ```powershell
 .\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task show <task_id>
-.\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task run-mock <task_id>
 .\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task history <task_id>
 ```
 
-The Gemini adapter uses an official API key supplied through the project's provider configuration. See [provider integration guidance](docs/PROVIDER_INTEGRATIONS.md) before enabling live connectivity.
+4. Approve the plan to advance to `IMPLEMENTING`, or reject it to revise or cancel:
+
+```powershell
+.\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task approve <task_id>
+# Or return to PLANNING for another planning step:
+.\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task reject <task_id> --return-to-planning
+# Or cancel the task:
+.\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task reject <task_id>
+```
+
+You can also run the full offline mock lifecycle on a task with `task run-mock <task_id>` or list tasks with `task list`. Passing a live provider (`gemini`, `openai`, or `anthropic`) to `--provider` requires that provider's configured official API credentials. See [provider integration guidance](docs/PROVIDER_INTEGRATIONS.md) before enabling live connectivity.
 
 ## Verification
 
