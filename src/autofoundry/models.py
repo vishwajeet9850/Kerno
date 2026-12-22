@@ -2,11 +2,242 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+# Milestone 1-B payload-size limits (AUD-013), measured in UTF-8 bytes.
+MAX_REQUEST_PROMPT_BYTES = 65_536
+MAX_REQUEST_SYSTEM_INSTRUCTION_BYTES = 16_384
+MAX_REQUEST_CONTEXT_ARTIFACTS_COUNT = 32
+MAX_REQUEST_CONTEXT_ARTIFACT_BYTES = 4_096
+MAX_REQUEST_CONTEXT_ARTIFACTS_TOTAL_BYTES = 32_768
+MAX_REQUEST_METADATA_BYTES = 8_192
+
+MAX_RESULT_SUMMARY_BYTES = 4_096
+MAX_RESULT_ARTIFACTS_COUNT = 32
+MAX_RESULT_ARTIFACT_BYTES = 2_048
+MAX_RESULT_ARTIFACTS_TOTAL_BYTES = 16_384
+MAX_RESULT_FINDINGS_COUNT = 50
+MAX_FINDING_LOCATION_BYTES = 1_024
+MAX_FINDING_MESSAGE_BYTES = 2_048
+MAX_FINDING_EVIDENCE_BYTES = 4_096
+MAX_RESULT_FINDINGS_TOTAL_BYTES = 32_768
+MAX_RESULT_METADATA_BYTES = 8_192
+
+
+def _utf8_byte_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _json_scalar_bytes(value: Any, field_name: str, remaining: int) -> int:
+    if value is None:
+        return 4  # null
+    if isinstance(value, bool):
+        return 4 if value else 5  # true / false
+    if isinstance(value, str):
+        # Every code point occupies >= 1 UTF-8 byte, plus 2 surrounding quotes.
+        if len(value) + 2 > remaining:
+            return remaining + 1
+        return _utf8_byte_len(json.dumps(value, ensure_ascii=False))
+    if isinstance(value, (int, float)):
+        try:
+            return _utf8_byte_len(json.dumps(value, allow_nan=True))
+        except ValueError:
+            # Exceeds Python's integer-to-string digit ceiling (>4300 digits).
+            return remaining + 1
+    raise ValueError(f"{field_name} must be JSON-serializable.")
+
+
+def _json_key_bytes(key: Any, field_name: str, remaining: int) -> int:
+    if isinstance(key, str):
+        return _json_scalar_bytes(key, field_name, remaining)
+    if key is None:
+        return 6  # "null"
+    if isinstance(key, bool):
+        return 6 if key else 7  # "true" / "false"
+    if isinstance(key, (int, float)):
+        try:
+            return _utf8_byte_len(json.dumps(str(key), ensure_ascii=False))
+        except ValueError:
+            return remaining + 1
+    raise ValueError(f"{field_name} must be JSON-serializable.")
+
+
+def _check_json_bytes_bounded(
+    value: Any,
+    field_name: str,
+    max_bytes: int,
+    *,
+    _seen: set[int] | None = None,
+) -> int:
+    """Measure compact UTF-8 JSON bytes and stop as soon as ``max_bytes`` is exceeded."""
+    seen = _seen if _seen is not None else set()
+    total = 0
+
+    def _add(amount: int) -> None:
+        nonlocal total
+        total += amount
+        if total > max_bytes:
+            raise ValueError(f"{field_name} exceeds limit: >{max_bytes} UTF-8 bytes.")
+
+    def _walk(node: Any) -> None:
+        if node is None or isinstance(node, (bool, str, int, float)):
+            _add(_json_scalar_bytes(node, field_name, max_bytes - total))
+            return
+        if isinstance(node, (list, tuple)):
+            obj_id = id(node)
+            if obj_id in seen:
+                raise ValueError(f"{field_name} must be JSON-serializable.")
+            if len(seen) >= 64:
+                raise ValueError(f"{field_name} exceeds maximum nesting depth (64).")
+            seen.add(obj_id)
+            try:
+                _add(2)  # []
+                for idx, item in enumerate(node):
+                    if idx > 0:
+                        _add(1)  # ,
+                    _walk(item)
+            finally:
+                seen.discard(obj_id)
+            return
+        if isinstance(node, dict):
+            obj_id = id(node)
+            if obj_id in seen:
+                raise ValueError(f"{field_name} must be JSON-serializable.")
+            if len(seen) >= 64:
+                raise ValueError(f"{field_name} exceeds maximum nesting depth (64).")
+            seen.add(obj_id)
+            try:
+                _add(2)  # {}
+                for idx, (key, val) in enumerate(node.items()):
+                    if idx > 0:
+                        _add(1)  # ,
+                    _add(_json_key_bytes(key, field_name, max_bytes - total))
+                    _add(1)  # :
+                    _walk(val)
+            finally:
+                seen.discard(obj_id)
+            return
+        raise ValueError(f"{field_name} must be JSON-serializable.")
+
+    _walk(value)
+    return total
+
+
+def _check_json_bytes(value: Any, field_name: str, max_bytes: int) -> Any:
+    _check_json_bytes_bounded(value, field_name, max_bytes)
+    return value
+
+
+def _check_findings_total_bytes(findings: list[ReviewFinding]) -> list[ReviewFinding]:
+    if len(findings) > MAX_RESULT_FINDINGS_COUNT:
+        raise ValueError(
+            f"findings count exceeds limit: {len(findings)} > max {MAX_RESULT_FINDINGS_COUNT}."
+        )
+    total = 2  # []
+    for idx, item in enumerate(findings):
+        if idx > 0:
+            total += 1  # ,
+        if total > MAX_RESULT_FINDINGS_TOTAL_BYTES:
+            raise ValueError(
+                f"findings total exceeds limit: >{MAX_RESULT_FINDINGS_TOTAL_BYTES} UTF-8 bytes."
+            )
+        total += _check_json_bytes_bounded(
+            item.model_dump(mode="json"),
+            "findings total",
+            MAX_RESULT_FINDINGS_TOTAL_BYTES - total,
+        )
+    return findings
+
+
+def _check_text_bytes(value: str, field_name: str, max_bytes: int) -> str:
+    size = _utf8_byte_len(value)
+    if size > max_bytes:
+        raise ValueError(f"{field_name} exceeds limit: {size} UTF-8 bytes > max {max_bytes} bytes.")
+    return value
+
+
+def _check_str_list_bytes(
+    items: list[str],
+    field_name: str,
+    *,
+    max_count: int,
+    max_item_bytes: int,
+    max_total_bytes: int,
+) -> list[str]:
+    if len(items) > max_count:
+        raise ValueError(f"{field_name} count exceeds limit: {len(items)} > max {max_count}.")
+    total = 0
+    for idx, item in enumerate(items):
+        size = _utf8_byte_len(item)
+        if size > max_item_bytes:
+            raise ValueError(
+                f"{field_name}[{idx}] exceeds limit: "
+                f"{size} UTF-8 bytes > max {max_item_bytes} bytes."
+            )
+        total += size
+    if total > max_total_bytes:
+        raise ValueError(
+            f"{field_name} total exceeds limit: {total} UTF-8 bytes > max {max_total_bytes} bytes."
+        )
+    return items
+
+
+def format_validation_error(exc: ValidationError) -> str:
+    """Format Pydantic validation errors as concise ``loc: msg`` text without input values."""
+    parts: list[str] = []
+    for err in exc.errors(include_input=False, include_url=False):
+        loc = ".".join(str(item) for item in err.get("loc", ())) or "<root>"
+        parts.append(f"{loc}: {err.get('msg', 'invalid value')}")
+    return "; ".join(parts)
+
+
+def validate_provider_request_limits(request: ProviderRequest) -> None:
+    """Enforce UTF-8 byte limits on a ``ProviderRequest`` (including ``model_construct``)."""
+    _check_text_bytes(request.prompt, "prompt", MAX_REQUEST_PROMPT_BYTES)
+    if request.system_instruction is not None:
+        _check_text_bytes(
+            request.system_instruction,
+            "system_instruction",
+            MAX_REQUEST_SYSTEM_INSTRUCTION_BYTES,
+        )
+    _check_str_list_bytes(
+        request.context_artifacts,
+        "context_artifacts",
+        max_count=MAX_REQUEST_CONTEXT_ARTIFACTS_COUNT,
+        max_item_bytes=MAX_REQUEST_CONTEXT_ARTIFACT_BYTES,
+        max_total_bytes=MAX_REQUEST_CONTEXT_ARTIFACTS_TOTAL_BYTES,
+    )
+    if not isinstance(request.metadata, dict):
+        raise ValueError("metadata must be a JSON object.")
+    _check_json_bytes(request.metadata, "metadata", MAX_REQUEST_METADATA_BYTES)
+
+
+def validate_agent_result_limits(result: AgentResult) -> None:
+    """Enforce UTF-8 byte limits on an ``AgentResult`` (including ``model_construct``)."""
+    _check_text_bytes(result.summary, "summary", MAX_RESULT_SUMMARY_BYTES)
+    _check_str_list_bytes(
+        result.artifacts,
+        "artifacts",
+        max_count=MAX_RESULT_ARTIFACTS_COUNT,
+        max_item_bytes=MAX_RESULT_ARTIFACT_BYTES,
+        max_total_bytes=MAX_RESULT_ARTIFACTS_TOTAL_BYTES,
+    )
+    for idx, finding in enumerate(result.findings):
+        _check_text_bytes(finding.location, f"findings[{idx}].location", MAX_FINDING_LOCATION_BYTES)
+        _check_text_bytes(finding.message, f"findings[{idx}].message", MAX_FINDING_MESSAGE_BYTES)
+        if finding.evidence is not None:
+            _check_text_bytes(
+                finding.evidence, f"findings[{idx}].evidence", MAX_FINDING_EVIDENCE_BYTES
+            )
+    _check_findings_total_bytes(result.findings)
+    if not isinstance(result.metadata, dict):
+        raise ValueError("metadata must be a JSON object.")
+    _check_json_bytes(result.metadata, "metadata", MAX_RESULT_METADATA_BYTES)
 
 
 def utc_now() -> datetime:
@@ -72,6 +303,23 @@ class ReviewFinding(BaseModel):
     message: str = Field(min_length=1)
     evidence: str | None = None
 
+    @field_validator("location")
+    @classmethod
+    def _validate_location_bytes(cls, value: str) -> str:
+        return _check_text_bytes(value, "location", MAX_FINDING_LOCATION_BYTES)
+
+    @field_validator("message")
+    @classmethod
+    def _validate_message_bytes(cls, value: str) -> str:
+        return _check_text_bytes(value, "message", MAX_FINDING_MESSAGE_BYTES)
+
+    @field_validator("evidence")
+    @classmethod
+    def _validate_evidence_bytes(cls, value: str | None) -> str | None:
+        if value is not None:
+            return _check_text_bytes(value, "evidence", MAX_FINDING_EVIDENCE_BYTES)
+        return value
+
 
 class TokenUsage(BaseModel):
     """Token accounting metadata reported by a provider adapter."""
@@ -130,12 +378,38 @@ class AgentResult(BaseModel):
 
     role: AgentRole
     status: ResultStatus
-    summary: str = Field(min_length=1, max_length=4000)
+    summary: str = Field(min_length=1)
     artifacts: list[str] = Field(default_factory=list)
     findings: list[ReviewFinding] = Field(default_factory=list)
     recommended_next_state: WorkflowState | None = None
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("summary")
+    @classmethod
+    def _validate_summary_bytes(cls, value: str) -> str:
+        return _check_text_bytes(value, "summary", MAX_RESULT_SUMMARY_BYTES)
+
+    @field_validator("artifacts")
+    @classmethod
+    def _validate_artifacts_bytes(cls, value: list[str]) -> list[str]:
+        return _check_str_list_bytes(
+            value,
+            "artifacts",
+            max_count=MAX_RESULT_ARTIFACTS_COUNT,
+            max_item_bytes=MAX_RESULT_ARTIFACT_BYTES,
+            max_total_bytes=MAX_RESULT_ARTIFACTS_TOTAL_BYTES,
+        )
+
+    @field_validator("findings")
+    @classmethod
+    def _validate_findings_bytes(cls, value: list[ReviewFinding]) -> list[ReviewFinding]:
+        return _check_findings_total_bytes(value)
+
+    @field_validator("metadata")
+    @classmethod
+    def _validate_result_metadata_bytes(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return _check_json_bytes(value, "metadata", MAX_RESULT_METADATA_BYTES)
 
 
 class ProviderRequest(BaseModel):
@@ -152,6 +426,36 @@ class ProviderRequest(BaseModel):
     max_output_tokens: int = Field(default=2048, ge=1)
     timeout_seconds: float | None = Field(default=None, gt=0.0, le=3600.0)
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("prompt")
+    @classmethod
+    def _validate_prompt_bytes(cls, value: str) -> str:
+        return _check_text_bytes(value, "prompt", MAX_REQUEST_PROMPT_BYTES)
+
+    @field_validator("system_instruction")
+    @classmethod
+    def _validate_system_instruction_bytes(cls, value: str | None) -> str | None:
+        if value is not None:
+            return _check_text_bytes(
+                value, "system_instruction", MAX_REQUEST_SYSTEM_INSTRUCTION_BYTES
+            )
+        return value
+
+    @field_validator("context_artifacts")
+    @classmethod
+    def _validate_context_artifacts_bytes(cls, value: list[str]) -> list[str]:
+        return _check_str_list_bytes(
+            value,
+            "context_artifacts",
+            max_count=MAX_REQUEST_CONTEXT_ARTIFACTS_COUNT,
+            max_item_bytes=MAX_REQUEST_CONTEXT_ARTIFACT_BYTES,
+            max_total_bytes=MAX_REQUEST_CONTEXT_ARTIFACTS_TOTAL_BYTES,
+        )
+
+    @field_validator("metadata")
+    @classmethod
+    def _validate_request_metadata_bytes(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return _check_json_bytes(value, "metadata", MAX_REQUEST_METADATA_BYTES)
 
 
 class ProviderResponse(BaseModel):

@@ -103,7 +103,7 @@
 - [x] Implement single-step proposal-only Reviewer CLI (`autofoundry task review <task_id> --provider {mock,gemini,openai,anthropic} [--prompt TEXT]`) requiring a valid approved `ARCHITECT` plan and a subsequent `ResultStatus.SUCCESS` `DEVELOPER` proposal, delimiting task, plan, and proposal inside `<untrusted_input>`, persisting one validated `REVIEWER` result (with structured `ReviewFinding` support) in `REVIEWING` without running tests, claiming code was applied/verified, or auto-advancing state (offline-verified; no shell, filesystem, repo, or tool access).
 - [ ] Enable actual user-prompt execution for the structured `Architect -> Developer -> Reviewer` loop (`AgentMessage` handoffs) strictly under M1-B guardrails.
 - [ ] Implement untrusted-input prompt-injection boundaries (`<untrusted_input>` delimiting separating system instructions from user prompts and repo content).
-- [ ] Enforce payload-size limits across `ProviderRequest` prompts/artifacts and `AgentResult` outputs (`artifacts`, `findings`, `metadata`, `AUD-013`).
+- [x] Enforce UTF-8 byte payload-size limits across `ProviderRequest` (`prompt`, `system_instruction`, `context_artifacts`, `metadata`) and `AgentResult` / `ReviewFinding` (`summary`, `artifacts`, `findings`, `metadata`, `AUD-013`) before provider dispatch and before persistence, rejecting oversized payloads explicitly without silent truncation or echoing raw oversized/secret values.
 - [ ] Enforce strict schema output validation and rejection logging (`AGENT_RESULT_REJECTED`) on real LLM outputs, plus projection-vs-event-log integrity reconciliation.
 - [ ] Enforce tool permission boundaries (no host shell or un-sandboxed filesystem writes until Milestone 2).
 

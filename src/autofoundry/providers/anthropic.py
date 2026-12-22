@@ -32,6 +32,7 @@ from autofoundry.models import (
     ProviderRequest,
     ProviderResponse,
     TokenUsage,
+    format_validation_error,
 )
 from autofoundry.providers._http import (
     ConnectionFactory,
@@ -534,7 +535,14 @@ class AnthropicProvider:
         try:
             result_data = json.loads(text)
             agent_result = AgentResult.model_validate(result_data)
-        except (ValueError, ValidationError) as exc:
+        except ValidationError as exc:
+            raise ProviderResponseError(
+                self._name,
+                f"Anthropic output failed AgentResult schema validation: "
+                f"{redact_secret_literal(format_validation_error(exc), secret)}",
+                status_code=resp.status_code,
+            ) from exc
+        except ValueError as exc:
             raise ProviderResponseError(
                 self._name,
                 f"Anthropic output failed AgentResult schema validation: "

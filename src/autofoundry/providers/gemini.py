@@ -30,6 +30,7 @@ from autofoundry.models import (
     ProviderRequest,
     ProviderResponse,
     TokenUsage,
+    format_validation_error,
 )
 from autofoundry.providers._http import (
     ConnectionFactory,
@@ -499,7 +500,14 @@ class GeminiProvider:
         try:
             result_data = json.loads(first_part["text"])
             agent_result = AgentResult.model_validate(result_data)
-        except (ValueError, ValidationError) as exc:
+        except ValidationError as exc:
+            raise ProviderResponseError(
+                self._name,
+                f"Gemini output failed AgentResult schema validation: "
+                f"{redact_text(format_validation_error(exc))}",
+                status_code=resp.status_code,
+            ) from exc
+        except ValueError as exc:
             raise ProviderResponseError(
                 self._name,
                 f"Gemini output failed AgentResult schema validation: {redact_text(str(exc))}",
