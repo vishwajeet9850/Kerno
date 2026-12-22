@@ -168,6 +168,23 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional additional planning focus for this single ARCHITECT request.",
     )
 
+    dev_p = task_sub.add_parser(
+        "develop",
+        help="Run one proposal-only DEVELOPER step from an approved Architect plan.",
+    )
+    dev_p.add_argument("task_id", help="Task identifier (must be in IMPLEMENTING state).")
+    dev_p.add_argument(
+        "--provider",
+        required=True,
+        choices=["mock", "gemini", "openai", "anthropic"],
+        help="Explicitly select one configured provider adapter (no automatic routing).",
+    )
+    dev_p.add_argument(
+        "--prompt",
+        default=None,
+        help="Optional additional focus for this single proposal-only DEVELOPER request.",
+    )
+
     mock_p = task_sub.add_parser(
         "run-mock",
         help="Execute an offline workflow cycle using MockProvider.",
@@ -323,6 +340,42 @@ def _handle_task_command(
             }
         return payload
 
+    if cmd == "develop":
+        task, response, approved_plan = orchestrator.develop_task(
+            args.task_id,
+            provider_name=args.provider,
+            prompt=args.prompt,
+        )
+        rec = response.agent_result.recommended_next_state
+        failed = response.agent_result.status == ResultStatus.FAILED
+        next_actions: dict[str, str] = {
+            "show": f"autofoundry task show {task.task_id}",
+            "history": f"autofoundry task history {task.task_id}",
+        }
+        if not failed:
+            next_actions["review"] = f"autofoundry task transition {task.task_id} --to REVIEWING"
+            next_actions["pause"] = (
+                f"autofoundry task transition {task.task_id} --to AWAITING_APPROVAL"
+            )
+        return {
+            "task_id": task.task_id,
+            "state": task.state.value,
+            "provider": response.provider_name,
+            "model": response.model_name,
+            "request_id": response.request_id,
+            "raw_response_id": response.raw_response_id,
+            "latency_ms": response.latency_ms,
+            "usage": response.usage.model_dump(mode="json") if response.usage is not None else None,
+            "usage_missing": response.usage is None,
+            "approved_plan_event_id": approved_plan.event_id,
+            "approved_plan_request_id": approved_plan.payload.get("request_id"),
+            "proposal_only": True,
+            "auto_transition_applied": False,
+            "held_recommended_next_state": rec.value if rec is not None else None,
+            "proposal": response.agent_result.model_dump(mode="json"),
+            "next_actions": next_actions,
+        }
+
     if cmd == "run-mock":
         return orchestrator.run_mock_lifecycle(args.task_id).model_dump(mode="json")
 
@@ -410,6 +463,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             and args.task_command == "plan"
             and isinstance(output, dict)
             and output.get("plan", {}).get("status") == ResultStatus.FAILED.value
+        ):
+            return 1
+        if (
+            args.command == "task"
+            and args.task_command == "develop"
+            and isinstance(output, dict)
+            and output.get("proposal", {}).get("status") == ResultStatus.FAILED.value
         ):
             return 1
         return 0

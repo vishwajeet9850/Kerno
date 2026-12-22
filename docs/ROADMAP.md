@@ -79,7 +79,7 @@
 
 ---
 
-## Milestone 1 — Real Provider Adapters & Controlled Prompt Execution *(M1-A In Progress)*
+## Milestone 1 — Real Provider Adapters & Controlled Prompt Execution *(M1-A & M1-B In Progress)*
 
 > **Safety Gate:** Milestone 1 is divided into **M1-A** (adapter infrastructure) and **M1-B** (prompt & output safety). **Unrestricted autonomous user-prompt execution must NOT be enabled until all M1-B requirements are complete.**
 
@@ -91,14 +91,15 @@
 - [x] Implement explicit missing-usage accounting (`usage: None`, `usage_missing: True`, `get_task_usage_summary()`), structured retryable-vs-fatal `ProviderError` subclasses, and bounded `RetryPolicy`.
 - [x] Enforce full 4-field M1-A Provider Contract Preflight checks (`response.request_id == request.request_id`, `response.provider_name == invoked_adapter.name`, `response.model_name == invoked_adapter.model_name`, `response.agent_result.role == request.role`).
 - [x] Implement real end-to-end in-flight HTTP cancellation via `CancellationToken`, `CancellableProviderAdapter`, non-blocking TCP `connect_ex`, non-blocking TLS `do_handshake()`, and `select.select` socket polling (`docs/adr/0006-synchronous-abortable-http-cancellation.md`; verified offline on Windows for stalled TLS handshake and in-flight response waits; `socket.getaddrinfo` DNS lookup remains synchronous).
-- [x] Implement single-step user-facing planning CLI (`autofoundry task plan <task_id> --provider {mock,gemini,openai,anthropic} [--prompt TEXT]`) submitting one explicit-provider `ARCHITECT` planning request, validating and persisting the result, and pausing in `AWAITING_APPROVAL` for human `approve` / `reject` (offline-verified; no routing, loops, payload-size limits, or tools).
 - [ ] Implement official cloud IAM/ADC wiring and streaming/async contracts (`AUD-011`).
 - [ ] Implement per-role model configuration & routing (`architect`, `developer`, `reviewer`) with `cross_family` validation (ensuring Reviewer family != Developer family).
 - [ ] Add externalized deployment pricing catalog for cost estimation (no hardcoded pricing).
 - [ ] Add forward SQLite schema migration runner (`schema_migrations` v1 -> v2+) with atomic task execution leases (`active_lease_id`, `lease_owner`, `lease_expires_at`) fencing `provider.execute()` and response persistence (`AUD-018`), plus UTC datetime normalization (`AUD-012`).
 - [ ] Execute opt-in live `autofoundry doctor --provider {gemini,openai,anthropic} --live` checks once official API keys are supplied.
 
-### Milestone 1-B — Prompt Execution, Injection Defenses & Runtime Guardrails
+### Milestone 1-B — Prompt Execution, Injection Defenses & Runtime Guardrails *(Incomplete)*
+- [x] Implement single-step user-facing planning CLI (`autofoundry task plan <task_id> --provider {mock,gemini,openai,anthropic} [--prompt TEXT]`) submitting one explicit-provider `ARCHITECT` planning request, validating and persisting the result, and pausing in `AWAITING_APPROVAL` for human `approve` / `reject` (offline-verified; no routing, loops, payload-size limits, or tools).
+- [x] Implement single-step proposal-only Developer CLI (`autofoundry task develop <task_id> --provider {mock,gemini,openai,anthropic} [--prompt TEXT]`) requiring `IMPLEMENTING` state and a latest approved `ARCHITECT` plan event (`APPROVAL_GRANTED` from `AWAITING_APPROVAL -> IMPLEMENTING`), delimiting task and plan inside `<untrusted_input>`, persisting the validated `AgentResult` without applying changes or auto-advancing workflow state (offline-verified; no shell, filesystem, repo, or tool access).
 - [ ] Enable actual user-prompt execution for the structured `Architect -> Developer -> Reviewer` loop (`AgentMessage` handoffs) strictly under M1-B guardrails.
 - [ ] Implement untrusted-input prompt-injection boundaries (`<untrusted_input>` delimiting separating system instructions from user prompts and repo content).
 - [ ] Enforce payload-size limits across `ProviderRequest` prompts/artifacts and `AgentResult` outputs (`artifacts`, `findings`, `metadata`, `AUD-013`).
