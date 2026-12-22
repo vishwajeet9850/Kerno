@@ -14,6 +14,7 @@ from autofoundry.config import Settings
 from autofoundry.errors import AutoFoundryError
 from autofoundry.models import AgentResult, AgentRole, ResultStatus, WorkflowState
 from autofoundry.orchestrator import Orchestrator
+from autofoundry.providers.anthropic import AnthropicProvider
 from autofoundry.providers.base import RetryPolicy
 from autofoundry.providers.gemini import GeminiProvider
 from autofoundry.providers.mock import MockProvider
@@ -46,7 +47,7 @@ def _build_parser() -> argparse.ArgumentParser:
     doctor_p = subparsers.add_parser("doctor", help="Inspect runtime readiness and SQLite storage.")
     doctor_p.add_argument(
         "--provider",
-        choices=["mock", "gemini", "openai"],
+        choices=["mock", "gemini", "openai", "anthropic"],
         default=None,
         help="Optional provider to run independent config/auth diagnostics against.",
     )
@@ -176,12 +177,18 @@ def _create_orchestrator(settings: Settings) -> tuple[Orchestrator, SQLiteTaskEv
         model_name=settings.openai_model,
         timeout_seconds=settings.provider_timeout_seconds,
     )
+    anthropic_provider = AnthropicProvider(
+        api_key=settings.anthropic_api_key,
+        model_name=settings.anthropic_model,
+        timeout_seconds=settings.provider_timeout_seconds,
+    )
     orchestrator = Orchestrator(
         store,
         providers={
             mock_provider.name: mock_provider,
             gemini_provider.name: gemini_provider,
             openai_provider.name: openai_provider,
+            anthropic_provider.name: anthropic_provider,
         },
         default_provider_name=mock_provider.name,
         retry_policy=RetryPolicy(max_attempts=settings.provider_max_attempts),
@@ -317,12 +324,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                     model_name=settings.openai_model,
                     timeout_seconds=settings.provider_timeout_seconds,
                 )
+                anthropic_provider = AnthropicProvider(
+                    api_key=settings.anthropic_api_key,
+                    model_name=settings.anthropic_model,
+                    timeout_seconds=settings.provider_timeout_seconds,
+                )
                 diag_orch = Orchestrator(
                     store,
                     providers={
                         mock_provider.name: mock_provider,
                         gemini_provider.name: gemini_provider,
                         openai_provider.name: openai_provider,
+                        anthropic_provider.name: anthropic_provider,
                     },
                     default_provider_name=mock_provider.name,
                 )

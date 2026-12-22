@@ -97,11 +97,14 @@ To ensure provider credentials and live LLM execution are never exposed to ungua
 
 ### Milestone 1-A — Provider Infrastructure & Connectivity *(Kerno — In Progress)*
 - Official provider adapters implementing `ProviderAdapter`, `CancellableProviderAdapter`, and `ProviderDiagnostics` behind the shared abortable HTTPS transport (`src/autofoundry/providers/_http.py`):
-  - **Implemented (offline-verified):** `GeminiProvider` (`generativelanguage.googleapis.com/v1beta`, `x-goog-api-key` header) and `OpenAIProvider` (`POST https://api.openai.com/v1/responses`, `GET https://api.openai.com/v1/models/{model}`, `Authorization: Bearer` header, Responses API `output_text` & `usage` parsing).
-  - **Pending:** `AnthropicProvider` and cloud IAM/ADC wiring.
+  - **Implemented (offline-verified):**
+    - `GeminiProvider` (`generativelanguage.googleapis.com/v1beta`, `x-goog-api-key` header)
+    - `OpenAIProvider` (`POST https://api.openai.com/v1/responses`, `GET https://api.openai.com/v1/models/{model}`, `Authorization: Bearer` header, Responses API `output_text` & `usage` parsing)
+    - `AnthropicProvider` (`POST https://api.anthropic.com/v1/messages`, `GET https://api.anthropic.com/v1/models/{model}`, `x-api-key` & `anthropic-version: 2023-06-01` headers, Messages API `content` `text` block, `stop_reason` / `refusal`, HTTP `529` overloaded retry, & `usage` parsing)
+  - **Pending:** cloud IAM/ADC wiring and streaming/async contracts.
 - Official authentication wiring (API keys via `SecretStr` settings; zero consumer OAuth token extraction).
 - Per-role model configuration and `cross_family` routing validation *(pending)*.
-- Opt-in live connectivity probes (`autofoundry doctor --provider {mock,gemini,openai} [--live]`; live Gemini and OpenAI API checks not yet executed).
+- Opt-in live connectivity probes (`autofoundry doctor --provider {mock,gemini,openai,anthropic} [--live]`; live Gemini, OpenAI, and Anthropic API checks not yet executed).
 - Observed `TokenUsage` tracking (explicit `usage=None` when omitted) and externalized cost accounting *(pricing catalog pending)*.
 - Structured retryable vs. fatal provider error handling (`PROVIDER_FAILED` audit persistence) and bounded `RetryPolicy`.
 - **Provider Contract Preflight Validation (Implemented):** Verifies on every provider response that `response.request_id == request.request_id`, `response.provider_name == invoked_adapter.name`, `response.model_name == invoked_adapter.model_name`, and `response.agent_result.role == request.role`.

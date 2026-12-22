@@ -86,15 +86,16 @@
 ### Milestone 1-A — Official Provider Adapters, Auth & Connectivity *(Incomplete)*
 - [x] Implement first official API adapter (`GeminiProvider` over HTTPS REST using `x-goog-api-key` header auth, same-origin HTTPS redirect restriction, strict nested response validation, and injectable offline transport).
 - [x] Implement official OpenAI Responses API adapter (`OpenAIProvider` over `POST https://api.openai.com/v1/responses` using `Authorization: Bearer` header auth, shared abortable HTTPS transport, strict nested validation, and injectable offline transport).
-- [x] Add `autofoundry doctor --provider {mock,gemini,openai} [--live]` separating config validation from read-only live connectivity checks (no user prompts or tools; **live Gemini and OpenAI API checks not yet executed**).
+- [x] Implement official Anthropic Messages API adapter (`AnthropicProvider` over `POST https://api.anthropic.com/v1/messages` using `x-api-key` and `anthropic-version: 2023-06-01` headers, shared abortable HTTPS transport, `refusal`/`stop_reason` validation, HTTP `529` overloaded retry, and injectable offline transport).
+- [x] Add `autofoundry doctor --provider {mock,gemini,openai,anthropic} [--live]` separating config validation from read-only live connectivity checks (no user prompts or tools; **live Gemini, OpenAI, and Anthropic API checks not yet executed**).
 - [x] Implement explicit missing-usage accounting (`usage: None`, `usage_missing: True`, `get_task_usage_summary()`), structured retryable-vs-fatal `ProviderError` subclasses, and bounded `RetryPolicy`.
 - [x] Enforce full 4-field M1-A Provider Contract Preflight checks (`response.request_id == request.request_id`, `response.provider_name == invoked_adapter.name`, `response.model_name == invoked_adapter.model_name`, `response.agent_result.role == request.role`).
 - [x] Implement real end-to-end in-flight HTTP cancellation via `CancellationToken`, `CancellableProviderAdapter`, non-blocking TCP `connect_ex`, non-blocking TLS `do_handshake()`, and `select.select` socket polling (`docs/adr/0006-synchronous-abortable-http-cancellation.md`; verified offline on Windows for stalled TLS handshake and in-flight response waits; `socket.getaddrinfo` DNS lookup remains synchronous).
-- [ ] Implement remaining official API adapter (`AnthropicProvider`), official cloud IAM/ADC wiring, and streaming/async contracts (`AUD-011`).
+- [ ] Implement official cloud IAM/ADC wiring and streaming/async contracts (`AUD-011`).
 - [ ] Implement per-role model configuration & routing (`architect`, `developer`, `reviewer`) with `cross_family` validation (ensuring Reviewer family != Developer family).
 - [ ] Add externalized deployment pricing catalog for cost estimation (no hardcoded pricing).
 - [ ] Add forward SQLite schema migration runner (`schema_migrations` v1 -> v2+) with atomic task execution leases (`active_lease_id`, `lease_owner`, `lease_expires_at`) fencing `provider.execute()` and response persistence (`AUD-018`), plus UTC datetime normalization (`AUD-012`).
-- [ ] Execute opt-in live `autofoundry doctor --provider gemini --live` and `autofoundry doctor --provider openai --live` checks once official API keys are supplied.
+- [ ] Execute opt-in live `autofoundry doctor --provider {gemini,openai,anthropic} --live` checks once official API keys are supplied.
 
 ### Milestone 1-B — Prompt Execution, Injection Defenses & Runtime Guardrails
 - [ ] Enable actual user-prompt execution for the structured `Architect -> Developer -> Reviewer` loop (`AgentMessage` handoffs) strictly under M1-B guardrails.

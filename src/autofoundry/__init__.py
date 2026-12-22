@@ -37,6 +37,7 @@ from autofoundry.models import (
 )
 from autofoundry.orchestrator import Orchestrator
 from autofoundry.providers import (
+    AnthropicProvider,
     CancellableProviderAdapter,
     CancellationToken,
     GeminiProvider,
@@ -57,6 +58,7 @@ __all__ = [
     "TERMINAL_STATES",
     "AgentResult",
     "AgentRole",
+    "AnthropicProvider",
     "ApprovalAuthorizer",
     "AuthorizationError",
     "AuthorizationResult",

@@ -37,6 +37,7 @@ class Settings(BaseModel):
     anthropic_api_key: SecretStr | None = None
     gemini_model: str = Field(default="gemini-2.5-flash", min_length=1)
     openai_model: str = Field(default="gpt-4.1", min_length=1)
+    anthropic_model: str = Field(default="claude-sonnet-4-20250514", min_length=1)
     provider_timeout_seconds: float = Field(default=30.0, gt=0.0, le=300.0)
     provider_max_attempts: int = Field(default=1, ge=1, le=5)
 
@@ -58,6 +59,9 @@ class Settings(BaseModel):
         raw_provider = os.getenv("AUTOFOUNDRY_DEFAULT_PROVIDER", "mock").strip().lower()
         raw_gemini_model = os.getenv("AUTOFOUNDRY_GEMINI_MODEL", "gemini-2.5-flash").strip()
         raw_openai_model = os.getenv("AUTOFOUNDRY_OPENAI_MODEL", "gpt-4.1").strip()
+        raw_anthropic_model = os.getenv(
+            "AUTOFOUNDRY_ANTHROPIC_MODEL", "claude-sonnet-4-20250514"
+        ).strip()
         raw_timeout = os.getenv("AUTOFOUNDRY_PROVIDER_TIMEOUT_SECONDS", "30").strip()
         raw_attempts = os.getenv("AUTOFOUNDRY_PROVIDER_MAX_ATTEMPTS", "1").strip()
 
@@ -96,6 +100,7 @@ class Settings(BaseModel):
                 anthropic_api_key=_optional_secret("ANTHROPIC_API_KEY"),
                 gemini_model=raw_gemini_model,
                 openai_model=raw_openai_model,
+                anthropic_model=raw_anthropic_model,
                 provider_timeout_seconds=parsed_timeout,
                 provider_max_attempts=parsed_attempts,
             )
