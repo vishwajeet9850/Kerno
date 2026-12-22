@@ -14,7 +14,7 @@ The repository is actively building that foundation. It currently includes the d
 - Supports an offline `MockProvider` and official Gemini, OpenAI, and Anthropic REST adapters using API-key header authentication behind a shared abortable HTTPS transport.
 - Validates provider responses and blocks redirects that could send API keys to another origin.
 - Supports cancellable TCP/TLS setup and in-flight HTTP requests, with cancellation recorded through the orchestration workflow.
-- Provides a CLI for task management, provider checks, single-step planning with human approval, single-step proposal-only Developer requests, and the offline mock workflow.
+- Provides a CLI for task management, provider checks, single-step planning with human approval, single-step proposal-only Developer and Reviewer requests, and the offline mock workflow.
 
 ## Project status
 
@@ -73,6 +73,14 @@ The validated plan is persisted and pauses in `AWAITING_APPROVAL` for human revi
 ```
 
 This step has no shell, filesystem, repository, or tool access. It persists and displays the validated proposal while keeping the task in `IMPLEMENTING` without applying code changes or auto-advancing state.
+
+6. Optionally run one proposal-only Reviewer step against the approved plan and successful Developer proposal:
+
+```powershell
+.\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task review <task_id> --provider mock
+```
+
+This step has no shell, filesystem, repository, or tool access. It does not run tests or claim code was applied or verified, and it keeps the task in `REVIEWING` without auto-advancing state.
 
 You can also run the full offline mock lifecycle on a task with `task run-mock <task_id>` or list tasks with `task list`. Passing a live provider (`gemini`, `openai`, or `anthropic`) to `--provider` requires that provider's configured official API credentials. See [provider integration guidance](docs/PROVIDER_INTEGRATIONS.md) before enabling live connectivity.
 
