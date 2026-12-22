@@ -89,7 +89,7 @@ def test_gemini_provider_protocols_and_safe_repr() -> None:
     assert isinstance(provider, CancellableProviderAdapter)
     assert isinstance(provider, ProviderDiagnostics)
     assert provider.name == "gemini"
-    assert provider.model_name == "gemini-2.5-flash"
+    assert provider.model_name == "gemini-3.5-flash-lite"
     assert TEST_SECRET_PLACEHOLDER not in repr(provider)
     assert TEST_SECRET_PLACEHOLDER not in str(provider)
 
@@ -143,7 +143,7 @@ def test_check_connectivity_live_uses_readonly_get_with_header_auth() -> None:
         seen.append(req)
         return GeminiHttpResponse(
             status_code=200,
-            body=json.dumps({"name": "models/gemini-2.5-flash"}).encode("utf-8"),
+            body=json.dumps({"name": "models/gemini-3.5-flash-lite"}).encode("utf-8"),
         )
 
     provider = GeminiProvider(api_key=SecretStr(TEST_SECRET_PLACEHOLDER), transport=ok_transport)
@@ -229,17 +229,69 @@ def test_execute_success_parses_result_and_usage_with_header_auth() -> None:
 
     assert len(seen) == 1
     assert seen[0].method == "POST"
-    assert seen[0].url.endswith("/models/gemini-2.5-flash:generateContent")
+    assert seen[0].url.endswith("/models/gemini-3.5-flash-lite:generateContent")
     assert "key=" not in seen[0].url
     assert seen[0].headers["x-goog-api-key"] == TEST_SECRET_PLACEHOLDER
+    assert seen[0].body is not None
+    body_json = json.loads(seen[0].body.decode("utf-8"))
+    gen_cfg = body_json["generationConfig"]
+    assert gen_cfg["responseMimeType"] == "application/json"
+    schema = gen_cfg["responseJsonSchema"]
+    assert "$defs" not in schema
+    assert "$ref" not in json.dumps(schema)
+    assert schema["type"] == "object"
+    assert schema["additionalProperties"] is False
+    assert set(schema["required"]) == {"role", "status", "summary", "artifacts", "findings"}
+    assert schema["properties"]["artifacts"] == {"type": "array", "items": {"type": "string"}}
+    assert schema["properties"]["findings"]["type"] == "array"
+    assert schema["properties"]["role"]["enum"] == [r.value for r in AgentRole]
+    assert schema["properties"]["status"]["enum"] == [s.value for s in ResultStatus]
     assert response.request_id == "req-gem-001"
     assert response.provider_name == "gemini"
-    assert response.model_name == "gemini-2.5-flash"
+    assert response.model_name == "gemini-3.5-flash-lite"
     assert response.agent_result == expected_result
     assert response.raw_response_id == "resp-123"
     assert response.usage is not None
     assert response.usage.input_tokens == 40
     assert response.usage.output_tokens == 15
+
+
+@pytest.mark.parametrize("bad_artifacts", [None, "single-file.py", {"a": 1}, [123]])
+def test_execute_rejects_malformed_artifacts_without_coercion(bad_artifacts: Any) -> None:
+    malformed = {
+        "role": "architect",
+        "status": "success",
+        "summary": "Plan with bad artifacts field",
+        "artifacts": bad_artifacts,
+        "findings": [],
+    }
+    raw_body = json.dumps(
+        {
+            "responseId": "resp-bad-art",
+            "candidates": [{"content": {"parts": [{"text": json.dumps(malformed)}]}}],
+        }
+    ).encode("utf-8")
+
+    provider = GeminiProvider(
+        api_key=SecretStr(TEST_SECRET_PLACEHOLDER),
+        transport=lambda req: GeminiHttpResponse(status_code=200, body=raw_body),
+    )
+    with pytest.raises(ProviderResponseError) as exc_info:
+        provider.execute(_make_request())
+    assert exc_info.value.retryable is False
+    assert "artifacts" in str(exc_info.value)
+
+
+def test_settings_gemini_model_default_and_env_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from autofoundry.config import Settings
+
+    monkeypatch.delenv("AUTOFOUNDRY_GEMINI_MODEL", raising=False)
+    assert Settings.from_env().gemini_model == "gemini-3.5-flash-lite"
+
+    monkeypatch.setenv("AUTOFOUNDRY_GEMINI_MODEL", "gemini-custom-test")
+    assert Settings.from_env().gemini_model == "gemini-custom-test"
 
 
 def test_execute_missing_usage_metadata_returns_none() -> None:

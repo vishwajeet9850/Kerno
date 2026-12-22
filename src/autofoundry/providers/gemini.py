@@ -26,10 +26,13 @@ from autofoundry.errors import (
 )
 from autofoundry.models import (
     AgentResult,
+    AgentRole,
     ProviderConnectivityReport,
     ProviderRequest,
     ProviderResponse,
+    ResultStatus,
     TokenUsage,
+    WorkflowState,
     format_validation_error,
 )
 from autofoundry.providers._http import (
@@ -46,7 +49,48 @@ from autofoundry.providers.base import CancellationToken
 from autofoundry.security import redact_text
 
 _DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+_DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+# Flat inline JSON Schema for Gemini v1beta generationConfig.responseJsonSchema.
+# Omits $defs/$ref/default/title/minLength for broad endpoint/model compatibility;
+# strict Pydantic validation still runs on every response without coercion.
+_AGENT_RESULT_RESPONSE_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "role": {"type": "string", "enum": [role.value for role in AgentRole]},
+        "status": {"type": "string", "enum": [status.value for status in ResultStatus]},
+        "summary": {"type": "string"},
+        "artifacts": {"type": "array", "items": {"type": "string"}},
+        "findings": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "severity": {
+                        "type": "string",
+                        "enum": ["low", "medium", "high", "critical"],
+                    },
+                    "location": {"type": "string"},
+                    "message": {"type": "string"},
+                    "evidence": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                },
+                "required": ["severity", "location", "message"],
+                "additionalProperties": False,
+            },
+        },
+        "recommended_next_state": {
+            "anyOf": [
+                {"type": "string", "enum": [state.value for state in WorkflowState]},
+                {"type": "null"},
+            ]
+        },
+        "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+        "metadata": {"type": "object", "additionalProperties": True},
+    },
+    "required": ["role", "status", "summary", "artifacts", "findings"],
+    "additionalProperties": False,
+}
 
 # Backward-compatible module aliases.
 GeminiHttpRequest = HttpRequest
@@ -124,7 +168,7 @@ class GeminiProvider:
         self,
         *,
         api_key: SecretStr | None = None,
-        model_name: str = "gemini-2.5-flash",
+        model_name: str = _DEFAULT_GEMINI_MODEL,
         provider_name: str = "gemini",
         base_url: str = _DEFAULT_BASE_URL,
         timeout_seconds: float = 30.0,
@@ -415,6 +459,7 @@ class GeminiProvider:
             ],
             "generationConfig": {
                 "responseMimeType": "application/json",
+                "responseJsonSchema": _AGENT_RESULT_RESPONSE_JSON_SCHEMA,
                 "maxOutputTokens": request.max_output_tokens,
             },
         }

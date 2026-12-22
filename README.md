@@ -18,7 +18,7 @@ The repository is actively building that foundation. It currently includes the d
 
 ## Project status
 
-**Milestone 1-A is in progress.** The Gemini, OpenAI, and Anthropic adapters, provider foundation, and single-step planning CLI are implemented with offline regression coverage. Live API checks against Gemini, OpenAI, and Anthropic have not been run. Cloud IAM/ADC wiring, model routing, streaming, and database migration/lease work remain open.
+**Milestone 1-A and 1-B are in progress.** The Gemini, OpenAI, and Anthropic adapters, provider foundation, and single-step Architect/Developer/Reviewer CLIs are implemented with offline regression coverage. Live Architect, Developer, and Reviewer calls succeeded with `gemini-3.5-flash-lite` (using `responseJsonSchema` structured output); live OpenAI and Anthropic API checks have not yet been run. Cloud IAM/ADC wiring, model routing, streaming, and database migration/lease work remain open.
 
 Kerno does not yet execute arbitrary user prompts as an autonomous coding loop. Full prompt-injection defenses, payload-size limits, and runtime guardrails are part of Milestone 1-B; isolated workspaces and sandboxed code execution are planned for Milestone 2. See the [roadmap](docs/ROADMAP.md) for the full plan and completion state.
 
