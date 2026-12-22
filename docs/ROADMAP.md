@@ -104,7 +104,8 @@
 - [ ] Enable actual user-prompt execution for the structured `Architect -> Developer -> Reviewer` loop (`AgentMessage` handoffs) strictly under M1-B guardrails.
 - [ ] Implement untrusted-input prompt-injection boundaries (`<untrusted_input>` delimiting separating system instructions from user prompts and repo content).
 - [x] Enforce UTF-8 byte payload-size limits across `ProviderRequest` (`prompt`, `system_instruction`, `context_artifacts`, `metadata`) and `AgentResult` / `ReviewFinding` (`summary`, `artifacts`, `findings`, `metadata`, `AUD-013`) before provider dispatch and before persistence, rejecting oversized payloads explicitly without silent truncation or echoing raw oversized/secret values.
-- [ ] Enforce strict schema output validation and rejection logging (`AGENT_RESULT_REJECTED`) on real LLM outputs, plus projection-vs-event-log integrity reconciliation.
+- [x] Implement read-only projection-vs-event-log integrity reconciliation (`check_task_integrity`, `check_store_integrity`, `autofoundry task integrity [TASK_ID]`) verifying `state`, `retry_count`, `created_at`, `updated_at`, retry bounds, event ordering, and transition chain continuity without mutating data or events (offline-verified).
+- [ ] Enforce strict schema output validation and rejection logging (`AGENT_RESULT_REJECTED`) on real LLM outputs.
 - [ ] Enforce tool permission boundaries (no host shell or un-sandboxed filesystem writes until Milestone 2).
 
 **Exit Gate:** Deterministic offline mock suite + gated integration tests against official API endpoints pass; M1-B prompt/payload/output guardrails verified; zero secrets in logs/SQLite.

@@ -28,12 +28,15 @@ from autofoundry.models import (
     AgentResult,
     AgentRole,
     EventType,
+    IntegrityIssue,
     ProviderConnectivityReport,
     ProviderFailureMetadata,
     ProviderRequest,
     ProviderResponse,
     ResultStatus,
+    StoreIntegrityReport,
     TaskEvent,
+    TaskIntegrityReport,
     TaskRecord,
     TokenUsage,
     WorkflowState,
@@ -189,6 +192,434 @@ class Orchestrator:
         """Return ordered audit events for an existing task."""
         self.get_task(task_id)
         return self._store.get_events(task_id)
+
+    def check_task_integrity(self, task_id: str) -> TaskIntegrityReport:
+        """Compare a task's stored projection with event-derived state (read-only).
+
+        Reconciles strictly event-derived fields (``state``, ``retry_count``,
+        ``created_at``, ``updated_at >= latest transition``, ``retry_count <= max_retries``)
+        and validates event ordering (``sequence_id``, ``created_at``) and state-chain
+        continuity. Never modifies tasks or events.
+
+        Editable projection fields (``title``, ``description``, ``max_retries``,
+        ``metadata``) may legitimately change via ``update_task_and_append_events``
+        (AUD-022) without a dedicated event schema, so they are intentionally not
+        required to equal the initial ``TASK_CREATED`` payload.
+        """
+        task = self.get_task(task_id)
+        events = self._store.get_events(task_id)
+        issues: list[IntegrityIssue] = []
+
+        if not events:
+            issues.append(
+                IntegrityIssue(
+                    code="event_history_missing",
+                    field="events",
+                    message=f"Task '{task.task_id}' has no events in the audit log.",
+                    expected=">= 1 event starting with task.created",
+                    actual="0 events",
+                )
+            )
+            return TaskIntegrityReport(
+                task_id=task.task_id,
+                healthy=False,
+                event_count=0,
+                stored_state=task.state,
+                derived_state=None,
+                stored_retry_count=task.retry_count,
+                derived_retry_count=None,
+                issues=issues,
+            )
+
+        transition_types = {
+            EventType.STATE_TRANSITIONED,
+            EventType.APPROVAL_GRANTED,
+            EventType.APPROVAL_REJECTED,
+            EventType.TASK_FAILED,
+        }
+        first = events[0]
+        if (
+            first.event_type != EventType.TASK_CREATED
+            or first.from_state is not None
+            or first.to_state != WorkflowState.PENDING
+        ):
+            issues.append(
+                IntegrityIssue(
+                    code="initial_event_invalid",
+                    field="events",
+                    message=(
+                        "First event must be task.created with from_state=None, to_state=PENDING."
+                    ),
+                    expected=(
+                        f"{EventType.TASK_CREATED.value}(None -> {WorkflowState.PENDING.value})"
+                    ),
+                    actual=(
+                        f"{first.event_type.value}("
+                        f"{first.from_state.value if first.from_state else None} -> "
+                        f"{first.to_state.value if first.to_state else None})"
+                    ),
+                    event_id=first.event_id,
+                    sequence_id=first.sequence_id,
+                )
+            )
+
+        def _same_tz_kind(left: Any, right: Any) -> bool:
+            return (left.tzinfo is None) == (right.tzinfo is None)
+
+        derived_state: WorkflowState | None = first.to_state
+        derived_retry_count = 0
+        last_seq: int | None = first.sequence_id
+        last_ts = first.created_at
+        last_transition_ts = first.created_at
+
+        for idx, event in enumerate(events[1:], start=1):
+            if event.sequence_id is not None:
+                if last_seq is not None and event.sequence_id <= last_seq:
+                    issues.append(
+                        IntegrityIssue(
+                            code="sequence_order_invalid",
+                            field="events",
+                            message=(
+                                f"Event sequence_id {event.sequence_id} is not strictly greater "
+                                f"than preceding sequence_id {last_seq}."
+                            ),
+                            expected=f"> {last_seq}",
+                            actual=str(event.sequence_id),
+                            event_id=event.event_id,
+                            sequence_id=event.sequence_id,
+                        )
+                    )
+                last_seq = event.sequence_id
+
+            if not _same_tz_kind(event.created_at, last_ts):
+                issues.append(
+                    IntegrityIssue(
+                        code="timestamp_timezone_mismatch",
+                        field="events",
+                        message=(
+                            f"Event index {idx} created_at timezone awareness does not match "
+                            "the preceding event."
+                        ),
+                        expected="timezone-aware UTC" if last_ts.tzinfo else "naive",
+                        actual=event.created_at.isoformat(),
+                        event_id=event.event_id,
+                        sequence_id=event.sequence_id,
+                    )
+                )
+            elif event.created_at < last_ts:
+                issues.append(
+                    IntegrityIssue(
+                        code="event_timestamp_out_of_order",
+                        field="events",
+                        message=(
+                            f"Event index {idx} created_at precedes the previous event timestamp."
+                        ),
+                        expected=f">= {last_ts.isoformat()}",
+                        actual=event.created_at.isoformat(),
+                        event_id=event.event_id,
+                        sequence_id=event.sequence_id,
+                    )
+                )
+            last_ts = event.created_at
+
+            if event.event_type == EventType.TASK_CREATED:
+                issues.append(
+                    IntegrityIssue(
+                        code="duplicate_task_created",
+                        field="events",
+                        message=f"Duplicate {EventType.TASK_CREATED.value} event at index {idx}.",
+                        event_id=event.event_id,
+                        sequence_id=event.sequence_id,
+                    )
+                )
+                continue
+
+            if event.event_type in transition_types:
+                if event.from_state is None or (
+                    derived_state is not None and event.from_state != derived_state
+                ):
+                    issues.append(
+                        IntegrityIssue(
+                            code="event_state_chain_mismatch",
+                            field="state",
+                            message=(
+                                "Transition event from_state does not match reconstructed state."
+                            ),
+                            expected=derived_state.value if derived_state else "non-null",
+                            actual=event.from_state.value if event.from_state else None,
+                            event_id=event.event_id,
+                            sequence_id=event.sequence_id,
+                        )
+                    )
+                if event.to_state is None:
+                    issues.append(
+                        IntegrityIssue(
+                            code="event_state_chain_mismatch",
+                            field="state",
+                            message="Transition event is missing to_state.",
+                            expected="non-null WorkflowState",
+                            actual="None",
+                            event_id=event.event_id,
+                            sequence_id=event.sequence_id,
+                        )
+                    )
+                    continue
+                if (
+                    event.from_state is not None
+                    and event.to_state not in ALLOWED_TRANSITIONS[event.from_state]
+                ):
+                    issues.append(
+                        IntegrityIssue(
+                            code="invalid_transition_in_history",
+                            field="state",
+                            message=(
+                                f"Disallowed workflow transition in event log: "
+                                f"{event.from_state.value} -> {event.to_state.value}."
+                            ),
+                            expected=str(
+                                sorted(s.value for s in ALLOWED_TRANSITIONS[event.from_state])
+                            ),
+                            actual=event.to_state.value,
+                            event_id=event.event_id,
+                            sequence_id=event.sequence_id,
+                        )
+                    )
+                elif event.event_type == EventType.APPROVAL_GRANTED and (
+                    event.from_state != WorkflowState.AWAITING_APPROVAL
+                    or event.to_state not in _APPROVAL_TARGETS
+                ):
+                    issues.append(
+                        IntegrityIssue(
+                            code="invalid_transition_in_history",
+                            field="state",
+                            message=(
+                                "human.approval_granted must transition from AWAITING_APPROVAL "
+                                "to IMPLEMENTING or PLANNING."
+                            ),
+                            expected="AWAITING_APPROVAL -> [IMPLEMENTING, PLANNING]",
+                            actual=(
+                                f"{event.from_state.value if event.from_state else None} -> "
+                                f"{event.to_state.value}"
+                            ),
+                            event_id=event.event_id,
+                            sequence_id=event.sequence_id,
+                        )
+                    )
+                elif event.event_type == EventType.APPROVAL_REJECTED and (
+                    event.from_state != WorkflowState.AWAITING_APPROVAL
+                    or event.to_state not in {WorkflowState.PLANNING, WorkflowState.CANCELLED}
+                ):
+                    issues.append(
+                        IntegrityIssue(
+                            code="invalid_transition_in_history",
+                            field="state",
+                            message=(
+                                "human.approval_rejected must transition from AWAITING_APPROVAL "
+                                "to PLANNING or CANCELLED."
+                            ),
+                            expected="AWAITING_APPROVAL -> [CANCELLED, PLANNING]",
+                            actual=(
+                                f"{event.from_state.value if event.from_state else None} -> "
+                                f"{event.to_state.value}"
+                            ),
+                            event_id=event.event_id,
+                            sequence_id=event.sequence_id,
+                        )
+                    )
+                elif (
+                    event.event_type == EventType.TASK_FAILED
+                    and event.to_state != WorkflowState.FAILED
+                ):
+                    issues.append(
+                        IntegrityIssue(
+                            code="invalid_transition_in_history",
+                            field="state",
+                            message="task.failed event must transition to FAILED.",
+                            expected=WorkflowState.FAILED.value,
+                            actual=event.to_state.value,
+                            event_id=event.event_id,
+                            sequence_id=event.sequence_id,
+                        )
+                    )
+                if (
+                    event.from_state is not None
+                    and (event.from_state, event.to_state) in RETRY_TRANSITIONS
+                ):
+                    derived_retry_count += 1
+                if "retry_count" in event.payload and event.payload["retry_count"] is not None:
+                    payload_retry = event.payload["retry_count"]
+                    if (
+                        not isinstance(payload_retry, int)
+                        or isinstance(payload_retry, bool)
+                        or payload_retry != derived_retry_count
+                    ):
+                        issues.append(
+                            IntegrityIssue(
+                                code="event_retry_count_mismatch",
+                                field="retry_count",
+                                message=(
+                                    "Transition event payload retry_count disagrees with history."
+                                ),
+                                expected=str(derived_retry_count),
+                                actual=repr(payload_retry),
+                                event_id=event.event_id,
+                                sequence_id=event.sequence_id,
+                            )
+                        )
+                derived_state = event.to_state
+                if (
+                    _same_tz_kind(event.created_at, last_transition_ts)
+                    and event.created_at > last_transition_ts
+                ):
+                    last_transition_ts = event.created_at
+                continue
+
+            # Non-transition event: only PROVIDER_FAILED allows (None, None) on CAS race.
+            if event.event_type == EventType.PROVIDER_FAILED and (
+                event.from_state is None and event.to_state is None
+            ):
+                continue
+            if derived_state is not None and (
+                event.from_state != derived_state or event.to_state != derived_state
+            ):
+                issues.append(
+                    IntegrityIssue(
+                        code="event_state_chain_mismatch",
+                        field="state",
+                        message=(
+                            "Non-transition event states do not match reconstructed workflow state."
+                        ),
+                        expected=f"{derived_state.value} -> {derived_state.value}",
+                        actual=(
+                            f"{event.from_state.value if event.from_state else None} -> "
+                            f"{event.to_state.value if event.to_state else None}"
+                        ),
+                        event_id=event.event_id,
+                        sequence_id=event.sequence_id,
+                    )
+                )
+
+        if derived_state is not None and task.state != derived_state:
+            issues.append(
+                IntegrityIssue(
+                    code="state_mismatch",
+                    field="state",
+                    message="Stored task state does not match event-derived state.",
+                    expected=derived_state.value,
+                    actual=task.state.value,
+                )
+            )
+        if task.retry_count != derived_retry_count:
+            issues.append(
+                IntegrityIssue(
+                    code="retry_count_mismatch",
+                    field="retry_count",
+                    message="Stored retry_count does not match event-derived retry_count.",
+                    expected=str(derived_retry_count),
+                    actual=str(task.retry_count),
+                )
+            )
+        if task.retry_count > task.max_retries:
+            issues.append(
+                IntegrityIssue(
+                    code="retry_count_exceeds_max_retries",
+                    field="max_retries",
+                    message="Stored retry_count exceeds stored max_retries.",
+                    expected=f"<= {task.max_retries}",
+                    actual=str(task.retry_count),
+                )
+            )
+        if not _same_tz_kind(task.created_at, first.created_at):
+            issues.append(
+                IntegrityIssue(
+                    code="timestamp_timezone_mismatch",
+                    field="created_at",
+                    message=("Stored created_at timezone awareness does not match initial event."),
+                    expected="timezone-aware UTC" if first.created_at.tzinfo else "naive",
+                    actual=task.created_at.isoformat(),
+                    event_id=first.event_id,
+                    sequence_id=first.sequence_id,
+                )
+            )
+        elif task.created_at != first.created_at:
+            issues.append(
+                IntegrityIssue(
+                    code="created_at_mismatch",
+                    field="created_at",
+                    message="Stored created_at does not match initial task.created event.",
+                    expected=first.created_at.isoformat(),
+                    actual=task.created_at.isoformat(),
+                    event_id=first.event_id,
+                    sequence_id=first.sequence_id,
+                )
+            )
+        if not _same_tz_kind(task.updated_at, last_transition_ts):
+            issues.append(
+                IntegrityIssue(
+                    code="timestamp_timezone_mismatch",
+                    field="updated_at",
+                    message=(
+                        "Stored updated_at timezone awareness does not match latest transition."
+                    ),
+                    expected="timezone-aware UTC" if last_transition_ts.tzinfo else "naive",
+                    actual=task.updated_at.isoformat(),
+                )
+            )
+        elif task.updated_at < last_transition_ts:
+            issues.append(
+                IntegrityIssue(
+                    code="updated_at_before_last_transition",
+                    field="updated_at",
+                    message="Stored updated_at precedes the latest workflow transition event.",
+                    expected=f">= {last_transition_ts.isoformat()}",
+                    actual=task.updated_at.isoformat(),
+                )
+            )
+        if not _same_tz_kind(task.updated_at, task.created_at):
+            issues.append(
+                IntegrityIssue(
+                    code="timestamp_timezone_mismatch",
+                    field="updated_at",
+                    message=(
+                        "Stored updated_at timezone awareness does not match stored created_at."
+                    ),
+                    expected="timezone-aware UTC" if task.created_at.tzinfo else "naive",
+                    actual=task.updated_at.isoformat(),
+                )
+            )
+        elif task.updated_at < task.created_at:
+            issues.append(
+                IntegrityIssue(
+                    code="updated_at_before_created_at",
+                    field="updated_at",
+                    message="Stored updated_at precedes stored created_at.",
+                    expected=f">= {task.created_at.isoformat()}",
+                    actual=task.updated_at.isoformat(),
+                )
+            )
+
+        return TaskIntegrityReport(
+            task_id=task.task_id,
+            healthy=not issues,
+            event_count=len(events),
+            stored_state=task.state,
+            derived_state=derived_state,
+            stored_retry_count=task.retry_count,
+            derived_retry_count=derived_retry_count,
+            issues=issues,
+        )
+
+    def check_store_integrity(self) -> StoreIntegrityReport:
+        """Reconcile every task projection in the store against its event log (read-only)."""
+        reports = [self.check_task_integrity(task.task_id) for task in self.list_tasks()]
+        corrupted = sum(1 for report in reports if not report.healthy)
+        return StoreIntegrityReport(
+            healthy=corrupted == 0,
+            checked_tasks=len(reports),
+            healthy_tasks=len(reports) - corrupted,
+            corrupted_tasks=corrupted,
+            reports=reports,
+        )
 
     def get_task_token_usage(self, task_id: str) -> TokenUsage:
         """Aggregate observed input/output tokens across accepted agent result events."""

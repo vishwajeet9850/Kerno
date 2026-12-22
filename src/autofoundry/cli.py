@@ -214,6 +214,17 @@ def _build_parser() -> argparse.ArgumentParser:
     hist_p = task_sub.add_parser("history", help="Print append-only event log for a task.")
     hist_p.add_argument("task_id", help="Task identifier.")
 
+    int_p = task_sub.add_parser(
+        "integrity",
+        help="Read-only projection vs. event-log reconciliation check (no repairs).",
+    )
+    int_p.add_argument(
+        "task_id",
+        nargs="?",
+        default=None,
+        help="Optional task identifier; checks all tasks when omitted.",
+    )
+
     return parser
 
 
@@ -444,6 +455,11 @@ def _handle_task_command(
     if cmd == "history":
         return [e.model_dump(mode="json") for e in orchestrator.get_history(args.task_id)]
 
+    if cmd == "integrity":
+        if args.task_id is not None:
+            return orchestrator.check_task_integrity(args.task_id).model_dump(mode="json")
+        return orchestrator.check_store_integrity().model_dump(mode="json")
+
     raise ValueError(f"Unsupported task command: {cmd}")
 
 
@@ -516,6 +532,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         finally:
             store.close()
 
+    if (
+        args.command == "task"
+        and args.task_command == "integrity"
+        and str(settings.db_path) != ":memory:"
+        and not settings.db_path.exists()
+    ):
+        print(f"Error: Database '{settings.db_path}' does not exist.", file=sys.stderr)
+        return 1
+
     orchestrator, store = _create_orchestrator(settings)
     try:
         output = _handle_task_command(args, orchestrator, settings)
@@ -539,6 +564,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             and args.task_command == "review"
             and isinstance(output, dict)
             and output.get("review", {}).get("status") == ResultStatus.FAILED.value
+        ):
+            return 1
+        if (
+            args.command == "task"
+            and args.task_command == "integrity"
+            and isinstance(output, dict)
+            and output.get("healthy") is False
         ):
             return 1
         return 0

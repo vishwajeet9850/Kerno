@@ -79,11 +79,15 @@ def run_verification() -> None:
         assert recovered.state == WorkflowState.PLANNING
         prior_events = orch_two.get_history("verify-task-001")
         assert len(prior_events) == 3  # task.created + state_transitioned + agent.result_recorded
+        assert orch_two.check_task_integrity("verify-task-001").healthy is True
 
         completed = orch_two.run_mock_lifecycle("verify-task-001")
         assert completed.state == WorkflowState.COMPLETED
         final_events = orch_two.get_history("verify-task-001")
         assert len(final_events) >= 7
+        store_report = orch_two.check_store_integrity()
+        assert store_report.healthy is True
+        assert store_report.corrupted_tasks == 0
         store_two.close()
 
         print(

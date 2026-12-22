@@ -503,3 +503,44 @@ class TaskEvent(BaseModel):
     actor: str = Field(min_length=1)
     payload: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=utc_now)
+
+
+class IntegrityIssue(BaseModel):
+    """Structured mismatch detected during read-only projection reconciliation."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    code: str = Field(min_length=1)
+    field: str = Field(min_length=1)
+    message: str = Field(min_length=1)
+    expected: str | None = None
+    actual: str | None = None
+    event_id: str | None = None
+    sequence_id: int | None = None
+
+
+class TaskIntegrityReport(BaseModel):
+    """Read-only comparison of a task projection against its append-only event log."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    task_id: str = Field(min_length=1)
+    healthy: bool
+    event_count: int = Field(ge=0)
+    stored_state: WorkflowState
+    derived_state: WorkflowState | None = None
+    stored_retry_count: int = Field(ge=0)
+    derived_retry_count: int | None = None
+    issues: list[IntegrityIssue] = Field(default_factory=list)
+
+
+class StoreIntegrityReport(BaseModel):
+    """Aggregate read-only integrity report across all tasks in a store."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    healthy: bool
+    checked_tasks: int = Field(ge=0)
+    healthy_tasks: int = Field(ge=0)
+    corrupted_tasks: int = Field(ge=0)
+    reports: list[TaskIntegrityReport] = Field(default_factory=list)
