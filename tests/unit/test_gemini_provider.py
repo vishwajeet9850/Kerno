@@ -618,3 +618,19 @@ def test_execute_malformed_nested_response_shapes_raise_provider_response_error(
     with pytest.raises(ProviderResponseError) as exc_info:
         provider.execute(_make_request())
     assert exc_info.value.retryable is False
+
+
+def test_gemini_scrubs_unprefixed_raw_secret_echoed_in_error() -> None:
+    def echo_transport(req: GeminiHttpRequest) -> GeminiHttpResponse:
+        body = {"error": {"message": f"Rejected credential: {TEST_SECRET_PLACEHOLDER}"}}
+        return GeminiHttpResponse(status_code=403, body=json.dumps(body).encode("utf-8"))
+
+    provider = GeminiProvider(api_key=SecretStr(TEST_SECRET_PLACEHOLDER), transport=echo_transport)
+    with pytest.raises(ProviderAuthenticationError) as exc_info:
+        provider.execute(_make_request())
+    assert TEST_SECRET_PLACEHOLDER not in str(exc_info.value)
+    assert "[REDACTED]" in str(exc_info.value)
+
+    report = provider.check_connectivity(live=True)
+    assert report.status == "auth_failed"
+    assert TEST_SECRET_PLACEHOLDER not in report.message

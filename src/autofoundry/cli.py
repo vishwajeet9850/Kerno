@@ -17,6 +17,7 @@ from autofoundry.orchestrator import Orchestrator
 from autofoundry.providers.base import RetryPolicy
 from autofoundry.providers.gemini import GeminiProvider
 from autofoundry.providers.mock import MockProvider
+from autofoundry.providers.openai import OpenAIProvider
 from autofoundry.security import configure_logging, redact_text
 from autofoundry.storage.sqlite import SQLiteTaskEventStore
 
@@ -45,7 +46,7 @@ def _build_parser() -> argparse.ArgumentParser:
     doctor_p = subparsers.add_parser("doctor", help="Inspect runtime readiness and SQLite storage.")
     doctor_p.add_argument(
         "--provider",
-        choices=["mock", "gemini"],
+        choices=["mock", "gemini", "openai"],
         default=None,
         help="Optional provider to run independent config/auth diagnostics against.",
     )
@@ -170,11 +171,17 @@ def _create_orchestrator(settings: Settings) -> tuple[Orchestrator, SQLiteTaskEv
         model_name=settings.gemini_model,
         timeout_seconds=settings.provider_timeout_seconds,
     )
+    openai_provider = OpenAIProvider(
+        api_key=settings.openai_api_key,
+        model_name=settings.openai_model,
+        timeout_seconds=settings.provider_timeout_seconds,
+    )
     orchestrator = Orchestrator(
         store,
         providers={
             mock_provider.name: mock_provider,
             gemini_provider.name: gemini_provider,
+            openai_provider.name: openai_provider,
         },
         default_provider_name=mock_provider.name,
         retry_policy=RetryPolicy(max_attempts=settings.provider_max_attempts),
@@ -305,11 +312,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     model_name=settings.gemini_model,
                     timeout_seconds=settings.provider_timeout_seconds,
                 )
+                openai_provider = OpenAIProvider(
+                    api_key=settings.openai_api_key,
+                    model_name=settings.openai_model,
+                    timeout_seconds=settings.provider_timeout_seconds,
+                )
                 diag_orch = Orchestrator(
                     store,
                     providers={
                         mock_provider.name: mock_provider,
                         gemini_provider.name: gemini_provider,
+                        openai_provider.name: openai_provider,
                     },
                     default_provider_name=mock_provider.name,
                 )

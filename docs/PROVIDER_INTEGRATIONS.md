@@ -95,14 +95,16 @@ A critical architectural reality uncovered during research is the sharp legal an
 
 To ensure provider credentials and live LLM execution are never exposed to unguarded prompts or oversized/unvalidated outputs, Milestone 1 is strictly split into two gated phases:
 
-### Milestone 1-A — Provider Infrastructure & Connectivity
-- Official provider adapters (`OpenAI`, `Gemini`/Vertex AI, `Anthropic`) implementing `ProviderAdapter`.
-- Official authentication wiring (API keys, GCP ADC / WIF, BYOK `SecretStr` settings; zero consumer OAuth token extraction).
-- Per-role model configuration and `cross_family` routing validation.
-- Opt-in live connectivity tests (`autofoundry doctor`).
-- Observed `TokenUsage` tracking and externalized cost accounting (no hardcoded pricing).
-- Structured retryable vs. fatal provider error handling (`PROVIDER_FAILED` audit persistence).
-- **Provider Contract Preflight Validation:** Verify on every provider response that `response.request_id == request.request_id`, `response.provider_name == invoked_adapter.name`, `response.model_name == invoked_adapter.model_name`, and `response.agent_result.role == request.role` (`request_id` and `role` are enforced in M0; `provider_name` and `model_name` checks complete the preflight in M1-A).
+### Milestone 1-A — Provider Infrastructure & Connectivity *(Kerno — In Progress)*
+- Official provider adapters implementing `ProviderAdapter`, `CancellableProviderAdapter`, and `ProviderDiagnostics` behind the shared abortable HTTPS transport (`src/autofoundry/providers/_http.py`):
+  - **Implemented (offline-verified):** `GeminiProvider` (`generativelanguage.googleapis.com/v1beta`, `x-goog-api-key` header) and `OpenAIProvider` (`POST https://api.openai.com/v1/responses`, `GET https://api.openai.com/v1/models/{model}`, `Authorization: Bearer` header, Responses API `output_text` & `usage` parsing).
+  - **Pending:** `AnthropicProvider` and cloud IAM/ADC wiring.
+- Official authentication wiring (API keys via `SecretStr` settings; zero consumer OAuth token extraction).
+- Per-role model configuration and `cross_family` routing validation *(pending)*.
+- Opt-in live connectivity probes (`autofoundry doctor --provider {mock,gemini,openai} [--live]`; live Gemini and OpenAI API checks not yet executed).
+- Observed `TokenUsage` tracking (explicit `usage=None` when omitted) and externalized cost accounting *(pricing catalog pending)*.
+- Structured retryable vs. fatal provider error handling (`PROVIDER_FAILED` audit persistence) and bounded `RetryPolicy`.
+- **Provider Contract Preflight Validation (Implemented):** Verifies on every provider response that `response.request_id == request.request_id`, `response.provider_name == invoked_adapter.name`, `response.model_name == invoked_adapter.model_name`, and `response.agent_result.role == request.role`.
 
 ### Milestone 1-B — Controlled Prompt Execution & Security Guardrails
 - Actual user-prompt execution through the multi-role orchestration loop.

@@ -9,6 +9,7 @@ from autofoundry.providers.base import (
 )
 from autofoundry.providers.gemini import GeminiHttpRequest, GeminiHttpResponse, GeminiProvider
 from autofoundry.providers.mock import MockProvider
+from autofoundry.providers.openai import OpenAIHttpRequest, OpenAIHttpResponse, OpenAIProvider
 
 __all__ = [
     "CancellableProviderAdapter",
@@ -17,6 +18,9 @@ __all__ = [
     "GeminiHttpResponse",
     "GeminiProvider",
     "MockProvider",
+    "OpenAIHttpRequest",
+    "OpenAIHttpResponse",
+    "OpenAIProvider",
     "ProviderAdapter",
     "ProviderDiagnostics",
     "RetryPolicy",
