@@ -208,3 +208,7 @@ class ProviderResponseError(ProviderError):
 
 class PersistenceError(AutoFoundryError):
     """Raised when the persistence backend encounters an integrity or I/O failure."""
+
+
+class WorkspaceError(AutoFoundryError):
+    """Raised when isolated Git worktree validation, creation, or removal fails."""

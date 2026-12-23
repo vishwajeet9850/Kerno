@@ -9,3 +9,5 @@ This directory records key architectural and engineering decisions for **AUTOFOU
 | [ADR-0003](./0003-deterministic-state-machine-and-append-only-event-log.md) | Deterministic State Machine & Append-Only SQLite Event Log | Accepted |
 | [ADR-0004](./0004-provider-abstraction-and-official-auth-only.md) | Vendor-Neutral `ProviderAdapter` & Official Auth Compliance | Accepted |
 | [ADR-0005](./0005-security-boundaries-and-human-approval-gates.md) | Trust Boundaries, Isolation Model & Human Approval Gates | Accepted |
+| [ADR-0006](./0006-synchronous-abortable-http-cancellation.md) | Synchronous Abortable HTTP Cancellation | Accepted |
+| [ADR-0007](./0007-isolated-git-worktree-management.md) | Isolated Per-Task Git Worktree Management (Milestone 2, Slice 1) | Accepted |

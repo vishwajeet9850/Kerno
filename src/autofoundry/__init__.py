@@ -19,6 +19,7 @@ from autofoundry.errors import (
     RetryLimitExceededError,
     TaskAlreadyExistsError,
     TaskNotFoundError,
+    WorkspaceError,
 )
 from autofoundry.models import (
     AgentResult,
@@ -53,6 +54,7 @@ from autofoundry.providers import (
 from autofoundry.security import RedactingLogFilter, configure_logging, redact_text, redact_value
 from autofoundry.state_machine import ALLOWED_TRANSITIONS, TERMINAL_STATES, WorkflowStateMachine
 from autofoundry.storage import SQLiteTaskEventStore, TaskEventStore
+from autofoundry.workspace import GitWorktreeManager, WorkspaceInfo, validate_task_id
 
 __version__ = "0.1.0"
 
@@ -72,6 +74,7 @@ __all__ = [
     "ConfigError",
     "EventType",
     "GeminiProvider",
+    "GitWorktreeManager",
     "IntegrityIssue",
     "InvalidStateTransitionError",
     "MockProvider",
@@ -109,8 +112,11 @@ __all__ = [
     "TrustedLocalUserAuthorizer",
     "WorkflowState",
     "WorkflowStateMachine",
+    "WorkspaceError",
+    "WorkspaceInfo",
     "__version__",
     "configure_logging",
     "redact_text",
     "redact_value",
+    "validate_task_id",
 ]

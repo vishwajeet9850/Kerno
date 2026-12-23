@@ -21,6 +21,7 @@ from autofoundry.providers.mock import MockProvider
 from autofoundry.providers.openai import OpenAIProvider
 from autofoundry.security import configure_logging, redact_text
 from autofoundry.storage.sqlite import SQLiteTaskEventStore
+from autofoundry.workspace import GitWorktreeManager
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -224,6 +225,26 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional task identifier; checks all tasks when omitted.",
     )
+
+    # autofoundry workspace ...
+    ws_parser = subparsers.add_parser(
+        "workspace",
+        help="Manage isolated per-task Git worktrees under .autofoundry/worktrees/.",
+    )
+    ws_sub = ws_parser.add_subparsers(dest="workspace_command", required=True)
+    for ws_cmd, ws_help in (
+        ("create", "Create a clean isolated worktree and af/<task_id> branch."),
+        ("status", "Inspect a managed task worktree (read-only)."),
+        ("remove", "Safely remove a clean managed task worktree (never force-removes)."),
+    ):
+        sub_p = ws_sub.add_parser(ws_cmd, help=ws_help)
+        sub_p.add_argument("task_id", help="Validated task identifier.")
+        sub_p.add_argument(
+            "--repo",
+            type=Path,
+            default=Path.cwd(),
+            help="Target repository root (defaults to current working directory).",
+        )
 
     return parser
 
@@ -531,6 +552,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         finally:
             store.close()
+
+    if args.command == "workspace":
+        try:
+            manager = GitWorktreeManager(args.repo)
+            ws_cmd = args.workspace_command
+            if ws_cmd == "create":
+                info = manager.create(args.task_id)
+            elif ws_cmd == "status":
+                info = manager.status(args.task_id)
+            elif ws_cmd == "remove":
+                info = manager.remove(args.task_id)
+            else:
+                raise ValueError(f"Unsupported workspace command: {ws_cmd}")
+            _emit(info.model_dump(mode="json"), as_json=args.json_output)
+            return 0
+        except (AutoFoundryError, ValueError) as exc:
+            print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
+            return 1
 
     if (
         args.command == "task"
