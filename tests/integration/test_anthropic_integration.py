@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 from pydantic import SecretStr
 
-from autofoundry import (
+from kerno import (
     AgentResult,
     AgentRole,
     AnthropicProvider,
@@ -28,8 +28,8 @@ from autofoundry import (
     SQLiteTaskEventStore,
     WorkflowState,
 )
-from autofoundry.cli import main as cli_main
-from autofoundry.providers.anthropic import AnthropicHttpRequest, AnthropicHttpResponse
+from kerno.cli import main as cli_main
+from kerno.providers.anthropic import AnthropicHttpRequest, AnthropicHttpResponse
 
 pytestmark = pytest.mark.integration
 

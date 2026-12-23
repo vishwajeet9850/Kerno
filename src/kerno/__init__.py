@@ -1,13 +1,13 @@
-"""AUTOFOUNDRY — Deterministic multi-model autonomous AI software engineering platform."""
+"""KERNO — Deterministic multi-model autonomous AI software engineering platform."""
 
-from autofoundry.auth import ApprovalAuthorizer, AuthorizationResult, TrustedLocalUserAuthorizer
-from autofoundry.config import Settings
-from autofoundry.errors import (
+from kerno.auth import ApprovalAuthorizer, AuthorizationResult, TrustedLocalUserAuthorizer
+from kerno.config import Settings
+from kerno.errors import (
     AuthorizationError,
-    AutoFoundryError,
     ConcurrentModificationError,
     ConfigError,
     InvalidStateTransitionError,
+    KernoError,
     PersistenceError,
     ProviderAuthenticationError,
     ProviderCancelledError,
@@ -21,7 +21,7 @@ from autofoundry.errors import (
     TaskNotFoundError,
     WorkspaceError,
 )
-from autofoundry.models import (
+from kerno.models import (
     AgentResult,
     AgentRole,
     EventType,
@@ -39,8 +39,8 @@ from autofoundry.models import (
     TokenUsage,
     WorkflowState,
 )
-from autofoundry.orchestrator import Orchestrator
-from autofoundry.providers import (
+from kerno.orchestrator import Orchestrator
+from kerno.providers import (
     AnthropicProvider,
     CancellableProviderAdapter,
     CancellationToken,
@@ -51,10 +51,10 @@ from autofoundry.providers import (
     ProviderDiagnostics,
     RetryPolicy,
 )
-from autofoundry.security import RedactingLogFilter, configure_logging, redact_text, redact_value
-from autofoundry.state_machine import ALLOWED_TRANSITIONS, TERMINAL_STATES, WorkflowStateMachine
-from autofoundry.storage import SQLiteTaskEventStore, TaskEventStore
-from autofoundry.workspace import (
+from kerno.security import RedactingLogFilter, configure_logging, redact_text, redact_value
+from kerno.state_machine import ALLOWED_TRANSITIONS, TERMINAL_STATES, WorkflowStateMachine
+from kerno.storage import SQLiteTaskEventStore, TaskEventStore
+from kerno.workspace import (
     MAX_PATCH_BYTES,
     GitWorktreeManager,
     PatchApplyResult,
@@ -75,7 +75,6 @@ __all__ = [
     "ApprovalAuthorizer",
     "AuthorizationError",
     "AuthorizationResult",
-    "AutoFoundryError",
     "CancellableProviderAdapter",
     "CancellationToken",
     "ConcurrentModificationError",
@@ -85,6 +84,7 @@ __all__ = [
     "GitWorktreeManager",
     "IntegrityIssue",
     "InvalidStateTransitionError",
+    "KernoError",
     "MockProvider",
     "OpenAIProvider",
     "Orchestrator",

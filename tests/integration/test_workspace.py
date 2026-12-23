@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from autofoundry import (
+from kerno import (
     MAX_PATCH_BYTES,
     GitWorktreeManager,
     PatchApplyResult,
@@ -20,7 +20,7 @@ from autofoundry import (
     WorkspaceError,
     validate_task_id,
 )
-from autofoundry.cli import main as cli_main
+from kerno.cli import main as cli_main
 
 pytestmark = pytest.mark.integration
 
@@ -44,7 +44,7 @@ def _init_repo(path: Path) -> tuple[Path, str]:
     _git(path, "init", "-b", "main")
     _git(path, "config", "user.name", "Kerno Test")
     _git(path, "config", "user.email", "test@example.invalid")
-    (path / ".gitignore").write_text(".autofoundry/\n", encoding="utf-8")
+    (path / ".gitignore").write_text(".kerno/\n", encoding="utf-8")
     (path / "README.md").write_text("hello kerno\n", encoding="utf-8")
     _git(path, "add", ".gitignore", "README.md")
     _git(path, "commit", "-m", "Initial commit")
@@ -63,11 +63,11 @@ def test_workspace_clean_create_status_remove_and_main_unchanged(
     rc_create = cli_main(["--json", "workspace", "create", "task_001", "--repo", str(repo)])
     assert rc_create == 0
     created = json.loads(capsys.readouterr().out)
-    wt_path = repo / ".autofoundry" / "worktrees" / "task_001"
-    meta_path = repo / ".autofoundry" / "worktree-meta" / "task_001.json"
+    wt_path = repo / ".kerno" / "worktrees" / "task_001"
+    meta_path = repo / ".kerno" / "worktree-meta" / "task_001.json"
 
     assert created["task_id"] == "task_001"
-    assert created["branch"] == "af/task_001"
+    assert created["branch"] == "kerno/task_001"
     assert created["exists"] is True
     assert created["registered"] is True
     assert created["clean"] is True
@@ -93,7 +93,7 @@ def test_workspace_clean_create_status_remove_and_main_unchanged(
     assert status["registered"] is True
     assert status["clean"] is True
     assert status["base_commit_sha"] == base_sha
-    assert status["branch"] == "af/task_001"
+    assert status["branch"] == "kerno/task_001"
 
     # 3. Remove via CLI
     rc_remove = cli_main(["--json", "workspace", "remove", "task_001", "--repo", str(repo)])
@@ -105,7 +105,7 @@ def test_workspace_clean_create_status_remove_and_main_unchanged(
     assert removed["branch_deleted"] is True
     assert not wt_path.exists()
     assert not meta_path.exists()
-    assert _git(repo, "branch", "--list", "af/task_001") == ""
+    assert _git(repo, "branch", "--list", "kerno/task_001") == ""
     assert _git(repo, "rev-parse", "HEAD") == base_sha
     assert _git(repo, "status", "--porcelain=v1", "--untracked-files=all") == ""
 
@@ -126,8 +126,8 @@ def test_workspace_refuses_dirty_source_and_dirty_worktree_removal(tmp_path: Pat
     dirty_file.write_text("uncommitted\n", encoding="utf-8")
     with pytest.raises(WorkspaceError, match="not clean"):
         mgr.create("task-dirty-src")
-    assert not (repo / ".autofoundry" / "worktrees" / "task-dirty-src").exists()
-    assert _git(repo, "branch", "--list", "af/task-dirty-src") == ""
+    assert not (repo / ".kerno" / "worktrees" / "task-dirty-src").exists()
+    assert _git(repo, "branch", "--list", "kerno/task-dirty-src") == ""
     dirty_file.unlink()
 
     # Dirty via modified tracked file
@@ -148,7 +148,7 @@ def test_workspace_refuses_dirty_source_and_dirty_worktree_removal(tmp_path: Pat
     with pytest.raises(WorkspaceError, match="uncommitted or untracked"):
         mgr.remove("task-dirty-wt")
     assert wt_path.exists()
-    assert _git(repo, "branch", "--list", "af/task-dirty-wt") != ""
+    assert _git(repo, "branch", "--list", "kerno/task-dirty-wt") != ""
 
     # Clean up the worktree file and verify safe removal now works.
     (wt_path / "notes.txt").unlink()
@@ -162,19 +162,19 @@ def test_workspace_preserves_preexisting_or_unmerged_branches(tmp_path: Path) ->
     mgr = GitWorktreeManager(repo)
 
     # 1. Pre-existing branch refuses create.
-    _git(repo, "branch", "af/preexisting")
+    _git(repo, "branch", "kerno/preexisting")
     with pytest.raises(WorkspaceError, match="already exists"):
         mgr.create("preexisting")
-    assert _git(repo, "rev-parse", "af/preexisting") == base_sha
+    assert _git(repo, "rev-parse", "kerno/preexisting") == base_sha
 
     # 2. Removing a worktree without ownership metadata keeps the branch.
     info = mgr.create("no-meta")
-    meta_path = repo / ".autofoundry" / "worktree-meta" / "no-meta.json"
+    meta_path = repo / ".kerno" / "worktree-meta" / "no-meta.json"
     meta_path.unlink()
     rem = mgr.remove("no-meta")
     assert rem.removed is True
     assert rem.branch_deleted is False
-    assert _git(repo, "branch", "--list", "af/no-meta") != ""
+    assert _git(repo, "branch", "--list", "kerno/no-meta") != ""
     assert not Path(info.worktree_path).exists()
 
     # 3. Unmerged commit on owned branch is NOT force-deleted by safe remove.
@@ -187,7 +187,7 @@ def test_workspace_preserves_preexisting_or_unmerged_branches(tmp_path: Path) ->
     assert rem2.removed is True
     assert rem2.branch_deleted is False
     assert rem2.note is not None
-    assert _git(repo, "branch", "--list", "af/unmerged") != ""
+    assert _git(repo, "branch", "--list", "kerno/unmerged") != ""
     assert _git(repo, "rev-parse", "HEAD") == base_sha
 
 
@@ -245,7 +245,7 @@ def test_workspace_rejects_symlinks_unregistered_dirs_linked_repo_and_forbidden_
         GitWorktreeManager(env_dir).create("ok-1")
 
     # 2. Unregistered directory at managed path cannot be removed.
-    unreg = repo / ".autofoundry" / "worktrees" / "unreg-1"
+    unreg = repo / ".kerno" / "worktrees" / "unreg-1"
     unreg.mkdir(parents=True)
     (unreg / "keep.txt").write_text("do not delete\n", encoding="utf-8")
     with pytest.raises(WorkspaceError, match="not a registered Git worktree"):
@@ -261,7 +261,7 @@ def test_workspace_rejects_symlinks_unregistered_dirs_linked_repo_and_forbidden_
     # 4. Symlink escape detection (real symlink when permitted, plus simulated fallback).
     escape_target = tmp_path / "outside"
     escape_target.mkdir()
-    sym_path = repo / ".autofoundry" / "worktrees" / "sym-1"
+    sym_path = repo / ".kerno" / "worktrees" / "sym-1"
     sym_path.parent.mkdir(parents=True, exist_ok=True)
     real_symlink_created = False
     try:
@@ -302,7 +302,7 @@ def test_workspace_uses_shell_false_and_never_uses_force_flags(
         recorded_calls.append((list(cmd), bool(kwargs.get("shell", False))))
         return real_run(cmd, *args, **kwargs)
 
-    monkeypatch.setattr("autofoundry.workspace.subprocess.run", spy_run)
+    monkeypatch.setattr("kerno.workspace.subprocess.run", spy_run)
     mgr = GitWorktreeManager(repo)
     mgr.create("spy-1")
     mgr.status("spy-1")
@@ -332,8 +332,8 @@ def test_workspace_refuses_create_when_managed_paths_not_git_ignored(tmp_path: P
     with pytest.raises(WorkspaceError, match="not ignored by Git"):
         mgr.create("task-no-ignore")
 
-    assert not (repo / ".autofoundry").exists()
-    assert _git(repo, "branch", "--list", "af/task-no-ignore") == ""
+    assert not (repo / ".kerno").exists()
+    assert _git(repo, "branch", "--list", "kerno/task-no-ignore") == ""
     assert _git(repo, "rev-parse", "HEAD") == head_before
     assert _git(repo, "status", "--porcelain=v1", "--untracked-files=all") == ""
     assert [p.name for p in repo.iterdir() if p.name != ".git"] == ["README.md"]
@@ -345,7 +345,7 @@ def test_workspace_refuses_create_when_metadata_path_only_unignored(tmp_path: Pa
     _git(repo, "init", "-b", "main")
     _git(repo, "config", "user.name", "Kerno Test")
     _git(repo, "config", "user.email", "test@example.invalid")
-    (repo / ".gitignore").write_text(".autofoundry/worktrees/\n", encoding="utf-8")
+    (repo / ".gitignore").write_text(".kerno/worktrees/\n", encoding="utf-8")
     (repo / "README.md").write_text("partial gitignore\n", encoding="utf-8")
     _git(repo, "add", ".gitignore", "README.md")
     _git(repo, "commit", "-m", "Initial commit")
@@ -355,14 +355,14 @@ def test_workspace_refuses_create_when_metadata_path_only_unignored(tmp_path: Pa
     with pytest.raises(WorkspaceError, match=r"metadata path.*not ignored by Git"):
         mgr.create("task-meta-unignored")
 
-    assert not (repo / ".autofoundry").exists()
-    assert _git(repo, "branch", "--list", "af/task-meta-unignored") == ""
+    assert not (repo / ".kerno").exists()
+    assert _git(repo, "branch", "--list", "kerno/task-meta-unignored") == ""
 
 
 def test_workspace_refuses_remove_with_ignored_env_file_and_keeps_it(tmp_path: Path) -> None:
     repo, _ = _init_repo(tmp_path / "ignored_wt_repo")
     # Add .env ignore rule in a committed .gitignore so the worktree inherits it.
-    (repo / ".gitignore").write_text(".autofoundry/\n.env\nignored_dir/\n", encoding="utf-8")
+    (repo / ".gitignore").write_text(".kerno/\n.env\nignored_dir/\n", encoding="utf-8")
     _git(repo, "add", ".gitignore")
     _git(repo, "commit", "-m", "Ignore .env and ignored_dir")
 
@@ -382,12 +382,12 @@ def test_workspace_refuses_remove_with_ignored_env_file_and_keeps_it(tmp_path: P
     assert env_file.is_file()
     assert env_file.read_text(encoding="utf-8") == "PLACEHOLDER=do_not_delete\n"
     assert (ignored_dir / "keep.txt").is_file()
-    assert _git(repo, "branch", "--list", "af/task-ignored") != ""
+    assert _git(repo, "branch", "--list", "kerno/task-ignored") != ""
 
 
 def test_workspace_refuses_create_when_metadata_already_exists(tmp_path: Path) -> None:
     repo, _ = _init_repo(tmp_path / "existing_meta_repo")
-    meta_path = repo / ".autofoundry" / "worktree-meta" / "task-meta.json"
+    meta_path = repo / ".kerno" / "worktree-meta" / "task-meta.json"
     meta_path.parent.mkdir(parents=True, exist_ok=True)
     original = '{"sentinel": "preserve-me"}\n'
     meta_path.write_text(original, encoding="utf-8")
@@ -397,15 +397,15 @@ def test_workspace_refuses_create_when_metadata_already_exists(tmp_path: Path) -
         mgr.create("task-meta")
 
     assert meta_path.read_text(encoding="utf-8") == original
-    assert not (repo / ".autofoundry" / "worktrees" / "task-meta").exists()
-    assert _git(repo, "branch", "--list", "af/task-meta") == ""
+    assert not (repo / ".kerno" / "worktrees" / "task-meta").exists()
+    assert _git(repo, "branch", "--list", "kerno/task-meta") == ""
 
 
 def _snapshot_tree(root: Path) -> dict[str, bytes]:
     snapshot: dict[str, bytes] = {}
     for p in sorted(root.rglob("*")):
         rel = p.relative_to(root)
-        if ".git" in rel.parts or ".autofoundry" in rel.parts:
+        if ".git" in rel.parts or ".kerno" in rel.parts:
             continue
         if p.is_file():
             snapshot[rel.as_posix()] = p.read_bytes()
@@ -461,7 +461,7 @@ def test_workspace_apply_check_valid_patch_is_read_only(
     result = PatchCheckResult.model_validate(payload)
     assert result.valid is True
     assert result.applied is False
-    assert result.branch == "af/patch-ok"
+    assert result.branch == "kerno/patch-ok"
     assert result.patch_bytes == len(patch_bytes)
     assert result.patch_sha256 == hashlib.sha256(patch_bytes).hexdigest()
     assert result.max_patch_bytes == MAX_PATCH_BYTES
@@ -561,7 +561,7 @@ def test_workspace_apply_check_invalid_patches_leave_repo_unchanged(
     assert not (wt_path.parent / "escape.txt").exists()
     assert _git(wt_path, "status", "--porcelain=v1", "--untracked-files=all") == ""
     assert _git(wt_path, "rev-parse", "HEAD") == base_sha
-    assert _git(wt_path, "rev-parse", "--abbrev-ref", "HEAD") == "af/patch-bad"
+    assert _git(wt_path, "rev-parse", "--abbrev-ref", "HEAD") == "kerno/patch-bad"
     assert _snapshot_tree(repo) == main_before
     assert _git(repo, "status", "--porcelain=v1", "--untracked-files=all") == ""
     assert _git(repo, "rev-parse", "HEAD") == base_sha
@@ -586,7 +586,7 @@ def test_workspace_apply_check_requires_existing_registered_clean_worktree(tmp_p
         mgr.apply_check("missing-wt", patch_file)
 
     # Unregistered directory at managed path
-    unreg = repo / ".autofoundry" / "worktrees" / "unreg-wt"
+    unreg = repo / ".kerno" / "worktrees" / "unreg-wt"
     unreg.mkdir(parents=True)
     with pytest.raises(WorkspaceError, match="does not exist"):
         mgr.apply_check("unreg-wt", patch_file)
@@ -706,7 +706,7 @@ def test_workspace_apply_check_uses_stdin_shell_false_and_no_unsafe_paths(
             apply_calls.append((cmd_list, bool(kwargs.get("shell", False)), kwargs.get("input")))
         return real_run(cmd, *args, **kwargs)
 
-    monkeypatch.setattr("autofoundry.workspace.subprocess.run", spy_run)
+    monkeypatch.setattr("kerno.workspace.subprocess.run", spy_run)
     res = mgr.apply_check("spy-patch", patch_file)
     assert res.valid is True
     assert res.applied is False
@@ -796,7 +796,7 @@ def test_workspace_apply_valid_patch_changes_only_task_worktree(
     assert result.expected_sha256 == digest
     assert result.patch_bytes == len(patch_bytes)
     assert result.max_patch_bytes == MAX_PATCH_BYTES
-    assert result.branch == "af/apply-ok"
+    assert result.branch == "kerno/apply-ok"
     assert result.status_lines
     assert result.details is None
 
@@ -804,7 +804,7 @@ def test_workspace_apply_valid_patch_changes_only_task_worktree(
     assert (wt_path / "README.md").read_text(encoding="utf-8") == "hello kerno\napplied line\n"
     assert (wt_path / "added.txt").read_text(encoding="utf-8") == "test\n"
     assert _git(wt_path, "rev-parse", "HEAD") == base_sha
-    assert _git(wt_path, "rev-parse", "--abbrev-ref", "HEAD") == "af/apply-ok"
+    assert _git(wt_path, "rev-parse", "--abbrev-ref", "HEAD") == "kerno/apply-ok"
 
     # Main checkout remains completely untouched.
     assert _snapshot_tree(repo) == main_before
@@ -991,7 +991,7 @@ def test_workspace_apply_requires_clean_registered_worktree_and_file_guards(
         mgr.apply("missing-wt", patch_file, expected_sha256=digest)
 
     # Unregistered directory at managed path
-    unreg = repo / ".autofoundry" / "worktrees" / "unreg-wt"
+    unreg = repo / ".kerno" / "worktrees" / "unreg-wt"
     unreg.mkdir(parents=True)
     with pytest.raises(WorkspaceError, match="does not exist"):
         mgr.apply("unreg-wt", patch_file, expected_sha256=digest)
@@ -1068,7 +1068,7 @@ def test_workspace_apply_reruns_check_and_applies_exact_verified_bytes_over_stdi
                 )
         return real_run(cmd, *args, **kwargs)
 
-    monkeypatch.setattr("autofoundry.workspace.subprocess.run", spy_run)
+    monkeypatch.setattr("kerno.workspace.subprocess.run", spy_run)
     res = mgr.apply("spy-apply", patch_file, expected_sha256=digest)
     assert res.checked is True
     assert res.applied is True

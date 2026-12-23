@@ -6,8 +6,8 @@ import time
 from collections import deque
 from collections.abc import Iterable
 
-from autofoundry.errors import ProviderError
-from autofoundry.models import (
+from kerno.errors import ProviderError
+from kerno.models import (
     AgentResult,
     AgentRole,
     ProviderRequest,

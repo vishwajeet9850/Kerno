@@ -12,8 +12,8 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from autofoundry.auth import ApprovalAuthorizer, AuthorizationResult, TrustedLocalUserAuthorizer
-from autofoundry.errors import (
+from kerno.auth import ApprovalAuthorizer, AuthorizationResult, TrustedLocalUserAuthorizer
+from kerno.errors import (
     AuthorizationError,
     ConcurrentModificationError,
     InvalidStateTransitionError,
@@ -24,7 +24,7 @@ from autofoundry.errors import (
     RetryLimitExceededError,
     TaskNotFoundError,
 )
-from autofoundry.models import (
+from kerno.models import (
     AgentResult,
     AgentRole,
     EventType,
@@ -45,26 +45,26 @@ from autofoundry.models import (
     validate_agent_result_limits,
     validate_provider_request_limits,
 )
-from autofoundry.providers.base import (
+from kerno.providers.base import (
     CancellableProviderAdapter,
     CancellationToken,
     ProviderAdapter,
     ProviderDiagnostics,
     RetryPolicy,
 )
-from autofoundry.security import (
+from kerno.security import (
     RedactingLogFilter,
     redact_text,
     redact_value,
     wrap_untrusted_input,
 )
-from autofoundry.state_machine import (
+from kerno.state_machine import (
     ALLOWED_TRANSITIONS,
     RETRY_TRANSITIONS,
     TERMINAL_STATES,
     WorkflowStateMachine,
 )
-from autofoundry.storage.base import TaskEventStore
+from kerno.storage.base import TaskEventStore
 
 logger = logging.getLogger(__name__)
 if not any(isinstance(flt, RedactingLogFilter) for flt in logger.filters):

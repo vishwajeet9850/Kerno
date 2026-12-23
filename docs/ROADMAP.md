@@ -1,4 +1,4 @@
-# AUTOFOUNDRY — Engineering Roadmap
+# KERNO — Engineering Roadmap
 
 > **Discipline:** Each milestone ships as a verified, testable increment. No milestone may skip security or verification gates to appear faster.
 
@@ -13,7 +13,7 @@
 - [x] Official provider authentication & ToS feasibility audit (OpenAI/Codex, Google Gemini/Vertex, Anthropic Claude).
 - [x] Architecture, Requirements, Threat Model, Quality Standards, and ADR-0001..0005.
 - [x] Repository layout, `pyproject.toml`, Ruff/Pytest config, `.env.example`, secure `.gitignore`.
-- [x] Core `autofoundry` Python package: Pydantic v2 models, deterministic state machine, SQLite append-only event log, `ProviderAdapter` interface, offline `MockProvider`, `Orchestrator`, and CLI entry point.
+- [x] Core `kerno` Python package: Pydantic v2 models, deterministic state machine, SQLite append-only event log, `ProviderAdapter` interface, offline `MockProvider`, `Orchestrator`, and CLI entry point.
 - [x] Unit & integration tests proving state transitions, invalid-transition rejection, and restart state recovery.
 
 **Exit Gate:** All unit/integration tests and Ruff lint/format checks pass cleanly; end-to-end foundation smoke check succeeds; Git changes inspected.
@@ -28,7 +28,7 @@
 - [x] Thread-safe `threading.RLock` + `PRAGMA busy_timeout = 5000` in `SQLiteTaskEventStore` (`AUD-002`).
 - [x] Untrusted `AgentResult` status/role validation, active-state enforcement, and explicit `approve_task` / `reject_task` human gates (`AUD-003`).
 - [x] Persistent `TokenUsage`, `raw_response_id`, `latency_ms`, and `PROVIDER_FAILED` event integrity + token aggregation helper (`AUD-004`).
-- [x] Secret redaction (`autofoundry.security`) across logs, exceptions, `Settings` (`SecretStr`), and SQLite payloads (`AUD-005`).
+- [x] Secret redaction (`kerno.security`) across logs, exceptions, `Settings` (`SecretStr`), and SQLite payloads (`AUD-005`).
 - [x] SQLite task/event ID mismatch validation, accurate error mapping, schema-version guard, and safe read error wrapping (`AUD-006`).
 - [x] `ConfigError` CLI handling for malformed env vars and bounded `TaskRecord.max_retries` (`AUD-007`).
 - [x] No-progress termination and policy-derived step ceilings in `run_mock_lifecycle` (`AUD-008`).
@@ -87,7 +87,7 @@
 - [x] Implement first official API adapter (`GeminiProvider` over HTTPS REST using `x-goog-api-key` header auth, same-origin HTTPS redirect restriction, strict nested response validation, and injectable offline transport).
 - [x] Implement official OpenAI Responses API adapter (`OpenAIProvider` over `POST https://api.openai.com/v1/responses` using `Authorization: Bearer` header auth, shared abortable HTTPS transport, strict nested validation, and injectable offline transport).
 - [x] Implement official Anthropic Messages API adapter (`AnthropicProvider` over `POST https://api.anthropic.com/v1/messages` using `x-api-key` and `anthropic-version: 2023-06-01` headers, shared abortable HTTPS transport, `refusal`/`stop_reason` validation, HTTP `529` overloaded retry, and injectable offline transport).
-- [x] Add `autofoundry doctor --provider {mock,gemini,openai,anthropic} [--live]` separating config validation from read-only live connectivity checks (no user prompts or tools; live `gemini-3.5-flash-lite` Architect/Developer/Reviewer calls verified; **live OpenAI and Anthropic API checks not yet executed**).
+- [x] Add `kerno doctor --provider {mock,gemini,openai,anthropic} [--live]` separating config validation from read-only live connectivity checks (no user prompts or tools; live `gemini-3.5-flash-lite` Architect/Developer/Reviewer calls verified; **live OpenAI and Anthropic API checks not yet executed**).
 - [x] Implement explicit missing-usage accounting (`usage: None`, `usage_missing: True`, `get_task_usage_summary()`), structured retryable-vs-fatal `ProviderError` subclasses, and bounded `RetryPolicy`.
 - [x] Enforce full 4-field M1-A Provider Contract Preflight checks (`response.request_id == request.request_id`, `response.provider_name == invoked_adapter.name`, `response.model_name == invoked_adapter.model_name`, `response.agent_result.role == request.role`).
 - [x] Implement real end-to-end in-flight HTTP cancellation via `CancellationToken`, `CancellableProviderAdapter`, non-blocking TCP `connect_ex`, non-blocking TLS `do_handshake()`, and `select.select` socket polling (`docs/adr/0006-synchronous-abortable-http-cancellation.md`; verified offline on Windows for stalled TLS handshake and in-flight response waits; `socket.getaddrinfo` DNS lookup remains synchronous).
@@ -95,16 +95,16 @@
 - [ ] Implement per-role model configuration & routing (`architect`, `developer`, `reviewer`) with `cross_family` validation (ensuring Reviewer family != Developer family).
 - [ ] Add externalized deployment pricing catalog for cost estimation (no hardcoded pricing).
 - [ ] Add forward SQLite schema migration runner (`schema_migrations` v1 -> v2+) with atomic task execution leases (`active_lease_id`, `lease_owner`, `lease_expires_at`) fencing `provider.execute()` and response persistence (`AUD-018`), plus UTC datetime normalization (`AUD-012`).
-- [ ] Execute opt-in live `autofoundry doctor --provider {openai,anthropic} --live` checks once official API keys are supplied (live `gemini-3.5-flash-lite` Architect/Developer/Reviewer calls verified with `responseJsonSchema`).
+- [ ] Execute opt-in live `kerno doctor --provider {openai,anthropic} --live` checks once official API keys are supplied (live `gemini-3.5-flash-lite` Architect/Developer/Reviewer calls verified with `responseJsonSchema`).
 
 ### Milestone 1-B — Prompt Execution, Injection Defenses & Runtime Guardrails *(Incomplete)*
-- [x] Implement single-step user-facing planning CLI (`autofoundry task plan <task_id> --provider {mock,gemini,openai,anthropic} [--prompt TEXT]`) submitting one explicit-provider `ARCHITECT` planning request, validating and persisting the result, and pausing in `AWAITING_APPROVAL` for human `approve` / `reject` (offline-verified; no routing, loops, payload-size limits, or tools).
-- [x] Implement single-step proposal-only Developer CLI (`autofoundry task develop <task_id> --provider {mock,gemini,openai,anthropic} [--prompt TEXT]`) requiring `IMPLEMENTING` state and a latest approved `ARCHITECT` plan event (`APPROVAL_GRANTED` from `AWAITING_APPROVAL -> IMPLEMENTING`), delimiting task and plan inside `<untrusted_input>`, persisting the validated `AgentResult` without applying changes or auto-advancing workflow state (offline-verified; no shell, filesystem, repo, or tool access).
-- [x] Implement single-step proposal-only Reviewer CLI (`autofoundry task review <task_id> --provider {mock,gemini,openai,anthropic} [--prompt TEXT]`) requiring a valid approved `ARCHITECT` plan and a subsequent `ResultStatus.SUCCESS` `DEVELOPER` proposal, delimiting task, plan, and proposal inside `<untrusted_input>`, persisting one validated `REVIEWER` result (with structured `ReviewFinding` support) in `REVIEWING` without running tests, claiming code was applied/verified, or auto-advancing state (offline-verified; no shell, filesystem, repo, or tool access).
+- [x] Implement single-step user-facing planning CLI (`kerno task plan <task_id> --provider {mock,gemini,openai,anthropic} [--prompt TEXT]`) submitting one explicit-provider `ARCHITECT` planning request, validating and persisting the result, and pausing in `AWAITING_APPROVAL` for human `approve` / `reject` (offline-verified; no routing, loops, payload-size limits, or tools).
+- [x] Implement single-step proposal-only Developer CLI (`kerno task develop <task_id> --provider {mock,gemini,openai,anthropic} [--prompt TEXT]`) requiring `IMPLEMENTING` state and a latest approved `ARCHITECT` plan event (`APPROVAL_GRANTED` from `AWAITING_APPROVAL -> IMPLEMENTING`), delimiting task and plan inside `<untrusted_input>`, persisting the validated `AgentResult` without applying changes or auto-advancing workflow state (offline-verified; no shell, filesystem, repo, or tool access).
+- [x] Implement single-step proposal-only Reviewer CLI (`kerno task review <task_id> --provider {mock,gemini,openai,anthropic} [--prompt TEXT]`) requiring a valid approved `ARCHITECT` plan and a subsequent `ResultStatus.SUCCESS` `DEVELOPER` proposal, delimiting task, plan, and proposal inside `<untrusted_input>`, persisting one validated `REVIEWER` result (with structured `ReviewFinding` support) in `REVIEWING` without running tests, claiming code was applied/verified, or auto-advancing state (offline-verified; no shell, filesystem, repo, or tool access).
 - [ ] Enable actual user-prompt execution for the structured `Architect -> Developer -> Reviewer` loop (`AgentMessage` handoffs) strictly under M1-B guardrails.
 - [ ] Implement untrusted-input prompt-injection boundaries (`<untrusted_input>` delimiting separating system instructions from user prompts and repo content).
 - [x] Enforce UTF-8 byte payload-size limits across `ProviderRequest` (`prompt`, `system_instruction`, `context_artifacts`, `metadata`) and `AgentResult` / `ReviewFinding` (`summary`, `artifacts`, `findings`, `metadata`, `AUD-013`) before provider dispatch and before persistence, rejecting oversized payloads explicitly without silent truncation or echoing raw oversized/secret values.
-- [x] Implement read-only projection-vs-event-log integrity reconciliation (`check_task_integrity`, `check_store_integrity`, `autofoundry task integrity [TASK_ID]`) verifying `state`, `retry_count`, `created_at`, `updated_at`, retry bounds, event ordering, and transition chain continuity without mutating data or events (offline-verified).
+- [x] Implement read-only projection-vs-event-log integrity reconciliation (`check_task_integrity`, `check_store_integrity`, `kerno task integrity [TASK_ID]`) verifying `state`, `retry_count`, `created_at`, `updated_at`, retry bounds, event ordering, and transition chain continuity without mutating data or events (offline-verified).
 - [ ] Enforce strict schema output validation and rejection logging (`AGENT_RESULT_REJECTED`) on real LLM outputs.
 - [ ] Enforce tool permission boundaries (no host shell or un-sandboxed filesystem writes until Milestone 2).
 
@@ -116,7 +116,8 @@
 
 **Goal:** Enable safe autonomous code modification, test execution, and adversarial verification inside isolated workspaces.
 
-- [ ] Implement `agent_runtime` workspace manager creating pre-task Git checkpoints and per-task Git worktrees (`af/<task_id>`).
+- [x] Implement the standalone workspace manager for clean-checkout checks, per-task Git worktrees (`kerno/<task_id>`), base-commit checkpoints, status, and safe removal (M2 Slices 1-3; local metadata is not yet correlated with `task_events`).
+- [x] Add read-only patch validation and explicit, SHA-256-verified patch application inside a clean task worktree (M2 Slices 2-3; no agent command execution).
 - [ ] Implement Docker container sandbox (non-root, resource caps, restricted network, workspace mount only, zero host API keys inside container).
 - [ ] Implement deterministic `VerificationEngine` executing project tests, Ruff/linters, type checks, and security scans (`bandit`, `gitleaks`), emitting immutable `VerificationResult` events (and optional cryptographic event hash-chaining for tamper-evident local provenance per `AUD-012`).
 - [ ] Implement human approval workflow (`AWAITING_APPROVAL` CLI/API approve & reject commands) guarding merges, pushes, and destructive operations.
@@ -142,7 +143,7 @@
 
 ## Milestone 4 — Commercial Cloud & Enterprise Readiness
 
-**Goal:** Prepare AUTOFOUNDRY for multi-tenant hosted cloud and team subscriptions.
+**Goal:** Prepare KERNO for multi-tenant hosted cloud and team subscriptions.
 
 - [ ] Multi-tenant authentication, RBAC, workspace isolation, and encrypted per-tenant credential vault (BYOK + official linked billing such as Claude Platform OAuth where authorized).
 - [ ] Remote ephemeral sandbox orchestration (cloud VMs / container pools).

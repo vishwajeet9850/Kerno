@@ -1,4 +1,4 @@
-"""Command-line interface for AUTOFOUNDRY Foundation Sprint."""
+"""Command-line interface for KERNO Foundation Sprint."""
 
 from __future__ import annotations
 
@@ -10,30 +10,30 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from autofoundry.config import Settings
-from autofoundry.errors import AutoFoundryError
-from autofoundry.models import AgentResult, AgentRole, ResultStatus, WorkflowState
-from autofoundry.orchestrator import Orchestrator
-from autofoundry.providers.anthropic import AnthropicProvider
-from autofoundry.providers.base import RetryPolicy
-from autofoundry.providers.gemini import GeminiProvider
-from autofoundry.providers.mock import MockProvider
-from autofoundry.providers.openai import OpenAIProvider
-from autofoundry.security import configure_logging, redact_text
-from autofoundry.storage.sqlite import SQLiteTaskEventStore
-from autofoundry.workspace import GitWorktreeManager
+from kerno.config import Settings
+from kerno.errors import KernoError
+from kerno.models import AgentResult, AgentRole, ResultStatus, WorkflowState
+from kerno.orchestrator import Orchestrator
+from kerno.providers.anthropic import AnthropicProvider
+from kerno.providers.base import RetryPolicy
+from kerno.providers.gemini import GeminiProvider
+from kerno.providers.mock import MockProvider
+from kerno.providers.openai import OpenAIProvider
+from kerno.security import configure_logging, redact_text
+from kerno.storage.sqlite import SQLiteTaskEventStore
+from kerno.workspace import GitWorktreeManager
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="autofoundry",
-        description="AUTOFOUNDRY deterministic orchestration CLI (Milestone 0 foundation).",
+        prog="kerno",
+        description="KERNO deterministic orchestration CLI (Milestone 0 foundation).",
     )
     parser.add_argument(
         "--db",
         type=Path,
         default=None,
-        help="Path to SQLite event store database (overrides AUTOFOUNDRY_DB_PATH).",
+        help="Path to SQLite event store database (overrides KERNO_DB_PATH).",
     )
     parser.add_argument(
         "--json",
@@ -44,7 +44,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    # autofoundry doctor
+    # kerno doctor
     doctor_p = subparsers.add_parser("doctor", help="Inspect runtime readiness and SQLite storage.")
     doctor_p.add_argument(
         "--provider",
@@ -58,7 +58,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Perform a read-only live API connectivity check (no user prompts or tools).",
     )
 
-    # autofoundry task ...
+    # kerno task ...
     task_parser = subparsers.add_parser("task", help="Manage tasks and workflow events.")
     task_sub = task_parser.add_subparsers(dest="task_command", required=True)
 
@@ -226,14 +226,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional task identifier; checks all tasks when omitted.",
     )
 
-    # autofoundry workspace ...
+    # kerno workspace ...
     ws_parser = subparsers.add_parser(
         "workspace",
-        help="Manage isolated per-task Git worktrees under .autofoundry/worktrees/.",
+        help="Manage isolated per-task Git worktrees under .kerno/worktrees/.",
     )
     ws_sub = ws_parser.add_subparsers(dest="workspace_command", required=True)
     for ws_cmd, ws_help in (
-        ("create", "Create a clean isolated worktree and af/<task_id> branch."),
+        ("create", "Create a clean isolated worktree and kerno/<task_id> branch."),
         ("status", "Inspect a managed task worktree (read-only)."),
         ("remove", "Safely remove a clean managed task worktree (never force-removes)."),
     ):
@@ -425,9 +425,9 @@ def _handle_task_command(
         }
         if awaiting:
             payload["next_actions"] = {
-                "approve": f"autofoundry task approve {task.task_id}",
-                "revise": f"autofoundry task reject {task.task_id} --return-to-planning",
-                "reject": f"autofoundry task reject {task.task_id}",
+                "approve": f"kerno task approve {task.task_id}",
+                "revise": f"kerno task reject {task.task_id} --return-to-planning",
+                "reject": f"kerno task reject {task.task_id}",
             }
         return payload
 
@@ -440,14 +440,12 @@ def _handle_task_command(
         rec = response.agent_result.recommended_next_state
         failed = response.agent_result.status == ResultStatus.FAILED
         next_actions: dict[str, str] = {
-            "show": f"autofoundry task show {task.task_id}",
-            "history": f"autofoundry task history {task.task_id}",
+            "show": f"kerno task show {task.task_id}",
+            "history": f"kerno task history {task.task_id}",
         }
         if not failed:
-            next_actions["review"] = f"autofoundry task transition {task.task_id} --to REVIEWING"
-            next_actions["pause"] = (
-                f"autofoundry task transition {task.task_id} --to AWAITING_APPROVAL"
-            )
+            next_actions["review"] = f"kerno task transition {task.task_id} --to REVIEWING"
+            next_actions["pause"] = f"kerno task transition {task.task_id} --to AWAITING_APPROVAL"
         return {
             "task_id": task.task_id,
             "state": task.state.value,
@@ -476,18 +474,16 @@ def _handle_task_command(
         rec = response.agent_result.recommended_next_state
         status = response.agent_result.status
         next_actions = {
-            "show": f"autofoundry task show {task.task_id}",
-            "history": f"autofoundry task history {task.task_id}",
+            "show": f"kerno task show {task.task_id}",
+            "history": f"kerno task history {task.task_id}",
         }
         if status == ResultStatus.SUCCESS:
-            next_actions["verify"] = f"autofoundry task transition {task.task_id} --to VERIFYING"
+            next_actions["verify"] = f"kerno task transition {task.task_id} --to VERIFYING"
         elif status in {ResultStatus.CHANGES_REQUESTED, ResultStatus.BLOCKED}:
             if task.retry_count < task.max_retries:
-                next_actions["revise"] = (
-                    f"autofoundry task transition {task.task_id} --to IMPLEMENTING"
-                )
+                next_actions["revise"] = f"kerno task transition {task.task_id} --to IMPLEMENTING"
             else:
-                next_actions["fail"] = f"autofoundry task transition {task.task_id} --to FAILED"
+                next_actions["fail"] = f"kerno task transition {task.task_id} --to FAILED"
         return {
             "task_id": task.task_id,
             "state": task.state.value,
@@ -531,7 +527,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         settings = Settings.from_env(db_path=args.db)
         configure_logging(settings.log_level)
-    except (AutoFoundryError, ValueError) as exc:
+    except (KernoError, ValueError) as exc:
         print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
         return 1
 
@@ -586,7 +582,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     exit_code = 1
             _emit(info, as_json=args.json_output)
             return exit_code
-        except AutoFoundryError as exc:
+        except KernoError as exc:
             print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
             return 1
         finally:
@@ -618,7 +614,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ValueError(f"Unsupported workspace command: {ws_cmd}")
             _emit(info.model_dump(mode="json"), as_json=args.json_output)
             return 0
-        except (AutoFoundryError, ValueError) as exc:
+        except (KernoError, ValueError) as exc:
             print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
             return 1
 
@@ -664,7 +660,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ):
             return 1
         return 0
-    except (AutoFoundryError, ValueError) as exc:
+    except (KernoError, ValueError) as exc:
         print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
         return 1
     finally:

@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from autofoundry import (
+from kerno import (
     AgentResult,
     AgentRole,
     AuthorizationError,
@@ -37,8 +37,8 @@ from autofoundry import (
     TokenUsage,
     WorkflowState,
 )
-from autofoundry.cli import main as cli_main
-from autofoundry.models import utc_now
+from kerno.cli import main as cli_main
+from kerno.models import utc_now
 
 pytestmark = pytest.mark.integration
 
@@ -641,9 +641,9 @@ def test_cli_handles_invalid_env_max_retries_and_approval_commands(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     env = os.environ.copy()
-    env["AUTOFOUNDRY_MAX_RETRIES"] = "notanint"
+    env["KERNO_MAX_RETRIES"] = "notanint"
     proc = subprocess.run(
-        [sys.executable, "-m", "autofoundry.cli", "doctor"],
+        [sys.executable, "-m", "kerno.cli", "doctor"],
         capture_output=True,
         text=True,
         env=env,

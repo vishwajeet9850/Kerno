@@ -1,4 +1,4 @@
-# AUTOFOUNDRY — Technical Requirements
+# KERNO — Technical Requirements
 
 > **Scope Legend:**  
 > - **[M0 — Implemented]** Delivered and verified in the Foundation Sprint (Milestone 0).  
@@ -28,7 +28,7 @@
 - **FR-023 [M1+]:** Production adapters shall support officially authorized authentication mechanisms only (API keys, cloud IAM/ADC/Workload Identity, or authorized platform OAuth) as defined in [PROVIDER_INTEGRATIONS.md](./PROVIDER_INTEGRATIONS.md), and support asynchronous/streaming execution and cancellation.
 
 ### 1.4 Verification, Memory & Surfaces
-- **FR-030 [M0]:** A command-line interface (`autofoundry`) shall expose task creation, status inspection, event history inspection, valid/invalid transition validation, and mock-provider step execution.
+- **FR-030 [M0]:** A command-line interface (`kerno`) shall expose task creation, status inspection, event history inspection, valid/invalid transition validation, and mock-provider step execution.
 - **FR-031 [M2+]:** An automated verification engine shall execute project tests, linters, type checks, and security scans in isolated workspaces and record immutable `VerificationResult` artifacts.
 - **FR-032 [M2+]:** Git worktree isolation and pre-task Git checkpoints shall isolate concurrent or experimental code modifications from the user's primary branch.
 - **FR-033 [M3+]:** A FastAPI backend and React/TypeScript/Vite web frontend shall expose real-time task progress, diffs, event timelines, cost tracking, and approval gates.
@@ -42,7 +42,7 @@
 - **NFR-002 [M0]:** Core orchestration tests must execute deterministically offline with 100% pass rate and zero reliance on live external LLM responses.
 
 ### 2.2 Security & Compliance
-- **NFR-010 [M0 / M0.2]:** No API keys, OAuth tokens, passwords, or `.env` files containing secrets may be committed to version control or emitted in logs, exceptions, or persisted SQLite events (`autofoundry.security` redaction + `SecretStr` configuration).
+- **NFR-010 [M0 / M0.2]:** No API keys, OAuth tokens, passwords, or `.env` files containing secrets may be committed to version control or emitted in logs, exceptions, or persisted SQLite events (`kerno.security` redaction + `SecretStr` configuration).
 - **NFR-011 [M0+]:** All agent outputs and repository contents must be treated as untrusted input, validated against strict schemas (`AgentResult` role/status/transition consistency in M0.2), and delimited against prompt injection (`[M1+]`) before entering orchestration or sandbox execution (`[M2+]`).
 - **NFR-012 [M1+]:** Provider integrations must strictly honor vendor Terms of Service (no consumer OAuth token extraction, subscription pooling, or private endpoint reverse-engineering).
 - **NFR-013 [M2+]:** Code execution by autonomous agents must be confined to isolated workspaces/containers with explicit command allowlists and filesystem boundaries.

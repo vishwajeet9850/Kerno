@@ -1,19 +1,19 @@
-"""Typed domain exceptions for AUTOFOUNDRY."""
+"""Typed domain exceptions for KERNO."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 
 
-class AutoFoundryError(Exception):
-    """Base exception for all AUTOFOUNDRY domain errors."""
+class KernoError(Exception):
+    """Base exception for all KERNO domain errors."""
 
 
-class ConfigError(AutoFoundryError):
+class ConfigError(KernoError):
     """Raised when environment or runtime configuration is invalid."""
 
 
-class InvalidStateTransitionError(AutoFoundryError):
+class InvalidStateTransitionError(KernoError):
     """Raised when a requested workflow state transition is not permitted."""
 
     def __init__(self, from_state: str, to_state: str, reason: str) -> None:
@@ -27,7 +27,7 @@ class AuthorizationError(InvalidStateTransitionError):
     """Raised when an approval or privileged transition is denied by an authorizer."""
 
 
-class RetryLimitExceededError(AutoFoundryError):
+class RetryLimitExceededError(KernoError):
     """Raised when a retry transition would exceed the configured retry ceiling."""
 
     def __init__(self, task_id: str, retry_count: int, max_retries: int) -> None:
@@ -37,7 +37,7 @@ class RetryLimitExceededError(AutoFoundryError):
         super().__init__(f"Task '{task_id}' exceeded retry budget ({retry_count}/{max_retries}).")
 
 
-class ConcurrentModificationError(AutoFoundryError):
+class ConcurrentModificationError(KernoError):
     """Raised when an optimistic concurrency check detects a conflicting mutation."""
 
     def __init__(
@@ -66,7 +66,7 @@ class ConcurrentModificationError(AutoFoundryError):
         )
 
 
-class TaskNotFoundError(AutoFoundryError):
+class TaskNotFoundError(KernoError):
     """Raised when referencing a task identifier that does not exist."""
 
     def __init__(self, task_id: str) -> None:
@@ -74,7 +74,7 @@ class TaskNotFoundError(AutoFoundryError):
         super().__init__(f"Task '{task_id}' was not found.")
 
 
-class TaskAlreadyExistsError(AutoFoundryError):
+class TaskAlreadyExistsError(KernoError):
     """Raised when attempting to create a task with an existing identifier."""
 
     def __init__(self, task_id: str) -> None:
@@ -82,7 +82,7 @@ class TaskAlreadyExistsError(AutoFoundryError):
         super().__init__(f"Task '{task_id}' already exists.")
 
 
-class ProviderError(AutoFoundryError):
+class ProviderError(KernoError):
     """Raised when a provider adapter encounters an execution or configuration error."""
 
     def __init__(
@@ -94,7 +94,7 @@ class ProviderError(AutoFoundryError):
         retryable: bool = False,
         status_code: int | None = None,
     ) -> None:
-        from autofoundry.security import redact_text
+        from kerno.security import redact_text
 
         self.provider_name = provider_name
         self.message = redact_text(message)
@@ -206,9 +206,9 @@ class ProviderResponseError(ProviderError):
         )
 
 
-class PersistenceError(AutoFoundryError):
+class PersistenceError(KernoError):
     """Raised when the persistence backend encounters an integrity or I/O failure."""
 
 
-class WorkspaceError(AutoFoundryError):
+class WorkspaceError(KernoError):
     """Raised when isolated Git worktree validation, creation, or removal fails."""

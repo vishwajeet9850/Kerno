@@ -1,4 +1,4 @@
-# AUTOFOUNDRY — Product Brief
+# KERNO — Product Brief
 
 > **Document Status:** Foundation Sprint (Milestone 0)  
 > **Scope Note:** This document distinguishes between **Foundation Sprint (Implemented in Milestone 0)** capabilities and **Target Platform Vision (Proposed for Subsequent Milestones)**.
@@ -7,11 +7,11 @@
 
 ## 1. Executive Summary
 
-**AUTOFOUNDRY** is an open-source, deterministic, multi-model autonomous AI software engineering platform designed to take a software product idea or engineering change from structured specification through implementation, independent cross-model review, and automated verification.
+**KERNO** is an open-source, deterministic, multi-model autonomous AI software engineering platform designed to take a software product idea or engineering change from structured specification through implementation, independent cross-model review, and automated verification.
 
-Unlike single-agent chat interfaces or ad-hoc CLI wrappers that rely on one model family to write, test, and grade its own work, AUTOFOUNDRY separates **orchestration**, **architecture**, **implementation**, **independent review**, and **empirical verification** into distinct planes managed by a deterministic Python control plane.
+Unlike single-agent chat interfaces or ad-hoc CLI wrappers that rely on one model family to write, test, and grade its own work, KERNO separates **orchestration**, **architecture**, **implementation**, **independent review**, and **empirical verification** into distinct planes managed by a deterministic Python control plane.
 
-Long term, AUTOFOUNDRY is engineered to support:
+Long term, KERNO is engineered to support:
 
 1. **Local & Self-Hosted Developer Teams** running reproducible autonomous engineering pipelines with full audit logs and Git isolation.
 2. **Commercial Cloud & Subscription Offerings** built on clean, legally compliant provider authentication, multi-tenant workspace isolation, usage accounting, and human-in-the-loop governance for consequential operations.
@@ -27,13 +27,13 @@ Current AI coding workflows suffer from four structural failures when moving bey
 3. **Weak Security & Isolation Boundaries:** Giving coding agents unguarded host filesystem or shell access exposes repositories to prompt injection, destructive Git operations, and credential leaks.
 4. **Evidence-Free Progress Claims:** Agents frequently claim tests pass or requirements are met without verifiable execution outputs from independent verification tools.
 
-AUTOFOUNDRY addresses these failures by enforcing **deterministic state transitions**, **structured inter-agent contracts**, **independent model-family review**, **append-only event persistence**, and **tool-verified execution evidence**.
+KERNO addresses these failures by enforcing **deterministic state transitions**, **structured inter-agent contracts**, **independent model-family review**, **append-only event persistence**, and **tool-verified execution evidence**.
 
 ---
 
 ## 3. Target Agent Organization (Vision)
 
-AUTOFOUNDRY organizes autonomous software engineering around specialized roles coordinated by a deterministic Python orchestrator:
+KERNO organizes autonomous software engineering around specialized roles coordinated by a deterministic Python orchestrator:
 
 | Role | Default Model Affinity (Configurable) | Primary Responsibilities |
 | --- | --- | --- |
@@ -74,7 +74,7 @@ Agents never coordinate through manually copied chat transcripts. Every handoff 
 
 - **Foundation Sprint (Implemented in Milestone 0):**
   - Repository layout, engineering/security/architecture documentation, and ADRs.
-  - Installable Python 3.12+ package (`autofoundry`) with CLI entry point.
+  - Installable Python 3.12+ package (`kerno`) with CLI entry point.
   - Strict Pydantic v2 task, message, event, and agent-result schemas.
   - Deterministic workflow state machine rejecting invalid transitions and enforcing retry ceilings.
   - Append-only SQLite event log + state projection supporting full restart recovery.

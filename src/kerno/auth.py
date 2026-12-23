@@ -1,4 +1,4 @@
-"""Approval identity and authorization interfaces for AUTOFOUNDRY.
+"""Approval identity and authorization interfaces for KERNO.
 
 Milestone 0 operates under an explicit **trusted-local-user** assumption for
 local CLI/process invocations: caller-supplied ``actor`` strings identify a
@@ -15,7 +15,7 @@ from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from autofoundry.models import AgentRole, TaskRecord, WorkflowState
+from kerno.models import AgentRole, TaskRecord, WorkflowState
 
 
 class AuthorizationResult(BaseModel):

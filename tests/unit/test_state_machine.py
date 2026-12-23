@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from autofoundry.errors import InvalidStateTransitionError, RetryLimitExceededError
-from autofoundry.models import TaskRecord, WorkflowState
-from autofoundry.state_machine import ALLOWED_TRANSITIONS, TERMINAL_STATES, WorkflowStateMachine
+from kerno.errors import InvalidStateTransitionError, RetryLimitExceededError
+from kerno.models import TaskRecord, WorkflowState
+from kerno.state_machine import ALLOWED_TRANSITIONS, TERMINAL_STATES, WorkflowStateMachine
 
 pytestmark = pytest.mark.unit
 

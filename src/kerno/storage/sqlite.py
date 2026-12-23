@@ -11,15 +11,15 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from autofoundry.errors import (
+from kerno.errors import (
     ConcurrentModificationError,
     PersistenceError,
     RetryLimitExceededError,
     TaskAlreadyExistsError,
     TaskNotFoundError,
 )
-from autofoundry.models import EventType, TaskEvent, TaskRecord, WorkflowState
-from autofoundry.security import contains_secret_token, redact_text, redact_value
+from kerno.models import EventType, TaskEvent, TaskRecord, WorkflowState
+from kerno.security import contains_secret_token, redact_text, redact_value
 
 _logger = logging.getLogger(__name__)
 _CURRENT_SCHEMA_VERSION = 1

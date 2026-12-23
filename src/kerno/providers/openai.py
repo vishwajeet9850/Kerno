@@ -16,7 +16,7 @@ from typing import Any
 
 from pydantic import SecretStr, ValidationError
 
-from autofoundry.errors import (
+from kerno.errors import (
     ProviderAuthenticationError,
     ProviderCancelledError,
     ProviderConnectionError,
@@ -25,7 +25,7 @@ from autofoundry.errors import (
     ProviderResponseError,
     ProviderTimeoutError,
 )
-from autofoundry.models import (
+from kerno.models import (
     AgentResult,
     ProviderConnectivityReport,
     ProviderRequest,
@@ -33,7 +33,7 @@ from autofoundry.models import (
     TokenUsage,
     format_validation_error,
 )
-from autofoundry.providers._http import (
+from kerno.providers._http import (
     ConnectionFactory,
     HttpRequest,
     HttpResponse,
@@ -41,8 +41,8 @@ from autofoundry.providers._http import (
     default_https_transport,
     redact_secret_literal,
 )
-from autofoundry.providers.base import CancellationToken
-from autofoundry.security import redact_text
+from kerno.providers.base import CancellationToken
+from kerno.security import redact_text
 
 _DEFAULT_BASE_URL = "https://api.openai.com/v1"
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")

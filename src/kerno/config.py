@@ -1,4 +1,4 @@
-"""Environment-backed runtime configuration for AUTOFOUNDRY."""
+"""Environment-backed runtime configuration for KERNO."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
-from autofoundry.errors import ConfigError
-from autofoundry.security import redact_text
+from kerno.errors import ConfigError
+from kerno.security import redact_text
 
 
 def _optional_secret(env_var: str) -> SecretStr | None:
@@ -26,7 +26,7 @@ class Settings(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     env: Literal["development", "test", "production"] = "development"
-    db_path: Path = Path(".autofoundry/autofoundry.db")
+    db_path: Path = Path(".kerno/kerno.db")
     max_retries: int = Field(default=3, ge=0, le=20)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     default_provider: str = Field(default="mock", min_length=1)
@@ -43,40 +43,36 @@ class Settings(BaseModel):
 
     @classmethod
     def from_env(cls, db_path: Path | None = None) -> Settings:
-        """Load runtime configuration from ``AUTOFOUNDRY_*`` environment variables.
+        """Load runtime configuration from ``KERNO_*`` environment variables.
 
         Raises:
             ConfigError: If any environment value is malformed or outside allowed bounds.
         """
         resolved_db = (
-            db_path
-            if db_path is not None
-            else Path(os.getenv("AUTOFOUNDRY_DB_PATH", ".autofoundry/autofoundry.db"))
+            db_path if db_path is not None else Path(os.getenv("KERNO_DB_PATH", ".kerno/kerno.db"))
         )
-        raw_env = os.getenv("AUTOFOUNDRY_ENV", "development").strip().lower()
-        raw_retries = os.getenv("AUTOFOUNDRY_MAX_RETRIES", "3").strip()
-        raw_log_level = os.getenv("AUTOFOUNDRY_LOG_LEVEL", "INFO").strip().upper()
-        raw_provider = os.getenv("AUTOFOUNDRY_DEFAULT_PROVIDER", "mock").strip().lower()
-        raw_gemini_model = os.getenv("AUTOFOUNDRY_GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-        raw_openai_model = os.getenv("AUTOFOUNDRY_OPENAI_MODEL", "gpt-4.1").strip()
-        raw_anthropic_model = os.getenv(
-            "AUTOFOUNDRY_ANTHROPIC_MODEL", "claude-sonnet-4-20250514"
-        ).strip()
-        raw_timeout = os.getenv("AUTOFOUNDRY_PROVIDER_TIMEOUT_SECONDS", "30").strip()
-        raw_attempts = os.getenv("AUTOFOUNDRY_PROVIDER_MAX_ATTEMPTS", "1").strip()
+        raw_env = os.getenv("KERNO_ENV", "development").strip().lower()
+        raw_retries = os.getenv("KERNO_MAX_RETRIES", "3").strip()
+        raw_log_level = os.getenv("KERNO_LOG_LEVEL", "INFO").strip().upper()
+        raw_provider = os.getenv("KERNO_DEFAULT_PROVIDER", "mock").strip().lower()
+        raw_gemini_model = os.getenv("KERNO_GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+        raw_openai_model = os.getenv("KERNO_OPENAI_MODEL", "gpt-4.1").strip()
+        raw_anthropic_model = os.getenv("KERNO_ANTHROPIC_MODEL", "claude-sonnet-4-20250514").strip()
+        raw_timeout = os.getenv("KERNO_PROVIDER_TIMEOUT_SECONDS", "30").strip()
+        raw_attempts = os.getenv("KERNO_PROVIDER_MAX_ATTEMPTS", "1").strip()
 
         try:
             parsed_retries = int(raw_retries)
         except ValueError as exc:
             raise ConfigError(
-                f"Invalid AUTOFOUNDRY_MAX_RETRIES='{redact_text(raw_retries)}': must be an integer."
+                f"Invalid KERNO_MAX_RETRIES='{redact_text(raw_retries)}': must be an integer."
             ) from exc
 
         try:
             parsed_timeout = float(raw_timeout)
         except ValueError as exc:
             raise ConfigError(
-                f"Invalid AUTOFOUNDRY_PROVIDER_TIMEOUT_SECONDS='{redact_text(raw_timeout)}': "
+                f"Invalid KERNO_PROVIDER_TIMEOUT_SECONDS='{redact_text(raw_timeout)}': "
                 "must be a number."
             ) from exc
 
@@ -84,7 +80,7 @@ class Settings(BaseModel):
             parsed_attempts = int(raw_attempts)
         except ValueError as exc:
             raise ConfigError(
-                f"Invalid AUTOFOUNDRY_PROVIDER_MAX_ATTEMPTS='{redact_text(raw_attempts)}': "
+                f"Invalid KERNO_PROVIDER_MAX_ATTEMPTS='{redact_text(raw_attempts)}': "
                 "must be an integer."
             ) from exc
 

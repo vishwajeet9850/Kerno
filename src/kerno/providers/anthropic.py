@@ -17,7 +17,7 @@ from typing import Any
 
 from pydantic import SecretStr, ValidationError
 
-from autofoundry.errors import (
+from kerno.errors import (
     ProviderAuthenticationError,
     ProviderCancelledError,
     ProviderConnectionError,
@@ -26,7 +26,7 @@ from autofoundry.errors import (
     ProviderResponseError,
     ProviderTimeoutError,
 )
-from autofoundry.models import (
+from kerno.models import (
     AgentResult,
     ProviderConnectivityReport,
     ProviderRequest,
@@ -34,7 +34,7 @@ from autofoundry.models import (
     TokenUsage,
     format_validation_error,
 )
-from autofoundry.providers._http import (
+from kerno.providers._http import (
     ConnectionFactory,
     HttpRequest,
     HttpResponse,
@@ -42,7 +42,7 @@ from autofoundry.providers._http import (
     default_https_transport,
     redact_secret_literal,
 )
-from autofoundry.providers.base import CancellationToken
+from kerno.providers.base import CancellationToken
 
 _DEFAULT_BASE_URL = "https://api.anthropic.com/v1"
 _DEFAULT_API_VERSION = "2023-06-01"

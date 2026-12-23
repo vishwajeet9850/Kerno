@@ -1,6 +1,6 @@
 # Architecture Decision Records (ADRs)
 
-This directory records key architectural and engineering decisions for **AUTOFOUNDRY**. Decisions follow a lightweight MADR-inspired format (`Context`, `Decision`, `Consequences`, `Alternatives Rejected`).
+This directory records key architectural and engineering decisions for **Kerno** (historically initialized as `AUTOFOUNDRY`). Decisions follow a lightweight MADR-inspired format (`Context`, `Decision`, `Consequences`, `Alternatives Rejected`).
 
 | ID | Title | Status |
 | --- | --- | --- |
@@ -13,3 +13,4 @@ This directory records key architectural and engineering decisions for **AUTOFOU
 | [ADR-0007](./0007-isolated-git-worktree-management.md) | Isolated Per-Task Git Worktree Management (Milestone 2, Slice 1) | Accepted |
 | [ADR-0008](./0008-read-only-patch-apply-check.md) | Read-Only Patch Validation (`workspace apply-check`, Milestone 2, Slice 2) | Accepted |
 | [ADR-0009](./0009-explicit-patch-apply.md) | Explicit SHA-256-Verified Patch Application (`workspace apply`, Milestone 2, Slice 3) | Accepted |
+| [ADR-0010](./0010-rename-package-and-cli-to-kerno.md) | Rename Package, CLI, Env Vars, and Runtime Paths to `kerno` | Accepted |

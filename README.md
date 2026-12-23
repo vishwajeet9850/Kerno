@@ -4,7 +4,7 @@
 
 Kerno coordinates software engineering work through explicit workflow states, validated data, bounded retries, and an append-only event history. Its aim is to make AI-assisted development observable and reviewable, with clear boundaries around provider access and execution.
 
-The repository is actively building that foundation. It currently includes the deterministic orchestration and persistence core, an offline mock provider, official Gemini, OpenAI, and Anthropic API adapters, and a single-step planning CLI. **The autonomous coding loop and unrestricted multi-step execution are not implemented.** The Python distribution and import package are still named `autofoundry` while the project is branded Kerno.
+The repository is actively building that foundation. It currently includes the deterministic orchestration and persistence core, an offline mock provider, official Gemini, OpenAI, and Anthropic API adapters, and a single-step planning CLI. **The autonomous coding loop and unrestricted multi-step execution are not implemented.**
 
 ## What Kerno does today
 
@@ -20,7 +20,7 @@ The repository is actively building that foundation. It currently includes the d
 
 **Milestone 1-A and 1-B are in progress.** The Gemini, OpenAI, and Anthropic adapters, provider foundation, and single-step Architect/Developer/Reviewer CLIs are implemented with offline regression coverage. Live Architect, Developer, and Reviewer calls succeeded with `gemini-3.5-flash-lite` (using `responseJsonSchema` structured output); live OpenAI and Anthropic API checks have not yet been run. Cloud IAM/ADC wiring, model routing, streaming, and database migration/lease work remain open.
 
-Kerno does not yet execute arbitrary user prompts as an autonomous coding loop. Full prompt-injection defenses, payload-size limits, and runtime guardrails are part of Milestone 1-B; isolated workspaces and sandboxed code execution are planned for Milestone 2. See the [roadmap](docs/ROADMAP.md) for the full plan and completion state.
+Kerno does not yet execute arbitrary user prompts as an autonomous coding loop. Full prompt-injection defenses, payload-size limits, and runtime guardrails are part of Milestone 1-B. Milestone 2 now includes isolated Git worktrees and manually invoked, SHA-256-verified patch operations; Docker sandboxing and automated verification are still planned. See the [roadmap](docs/ROADMAP.md) for the full plan and completion state.
 
 ## Quickstart
 
@@ -35,16 +35,18 @@ On Windows, run the virtual environment executables directly if PowerShell block
 
 Run the single-step planning workflow with the offline mock provider:
 
+For the commands below, copy the returned task ID into a PowerShell variable such as $taskId = "task_...", then use $taskId in place of <task_id>. Do not type the angle-bracket placeholder literally; PowerShell treats < as an operator.
+
 1. Create a task:
 
 ```powershell
-.\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task create --title "Foundation check" --description "Verify the deterministic planning workflow"
+.\.venv\Scripts\kerno.exe --db .kerno/demo.db task create --title "Foundation check" --description "Verify the deterministic planning workflow"
 ```
 
 2. Submit a single planning step using the task ID printed by `task create`:
 
 ```powershell
-.\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task plan <task_id> --provider mock
+.\.venv\Scripts\kerno.exe --db .kerno/demo.db task plan <task_id> --provider mock
 ```
 
 The validated plan is persisted and pauses in `AWAITING_APPROVAL` for human review.
@@ -52,24 +54,24 @@ The validated plan is persisted and pauses in `AWAITING_APPROVAL` for human revi
 3. Inspect the task state and event history:
 
 ```powershell
-.\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task show <task_id>
-.\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task history <task_id>
+.\.venv\Scripts\kerno.exe --db .kerno/demo.db task show <task_id>
+.\.venv\Scripts\kerno.exe --db .kerno/demo.db task history <task_id>
 ```
 
 4. Approve the plan to advance to `IMPLEMENTING`, or reject it to revise or cancel:
 
 ```powershell
-.\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task approve <task_id>
+.\.venv\Scripts\kerno.exe --db .kerno/demo.db task approve <task_id>
 # Or return to PLANNING for another planning step:
-.\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task reject <task_id> --return-to-planning
+.\.venv\Scripts\kerno.exe --db .kerno/demo.db task reject <task_id> --return-to-planning
 # Or cancel the task:
-.\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task reject <task_id>
+.\.venv\Scripts\kerno.exe --db .kerno/demo.db task reject <task_id>
 ```
 
 5. After approving the plan into `IMPLEMENTING`, submit one proposal-only Developer step using the approved Architect plan as untrusted context:
 
 ```powershell
-.\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task develop <task_id> --provider mock
+.\.venv\Scripts\kerno.exe --db .kerno/demo.db task develop <task_id> --provider mock
 ```
 
 This step has no shell, filesystem, repository, or tool access. It persists and displays the validated proposal while keeping the task in `IMPLEMENTING` without applying code changes or auto-advancing state.
@@ -77,7 +79,7 @@ This step has no shell, filesystem, repository, or tool access. It persists and 
 6. Optionally run one proposal-only Reviewer step against the approved plan and successful Developer proposal:
 
 ```powershell
-.\.venv\Scripts\autofoundry.exe --db .autofoundry/demo.db task review <task_id> --provider mock
+.\.venv\Scripts\kerno.exe --db .kerno/demo.db task review <task_id> --provider mock
 ```
 
 This step has no shell, filesystem, repository, or tool access. It does not run tests or claim code was applied or verified, and it keeps the task in `REVIEWING` without auto-advancing state.
@@ -86,23 +88,23 @@ You can also run the full offline mock lifecycle on a task with `task run-mock <
 
 ### Isolated worktree and patch workflow
 
-When the target repository has a clean working tree and ignores `.autofoundry/` in `.gitignore`, you can manage a dedicated task worktree under `.autofoundry/worktrees/<task_id>` on branch `af/<task_id>`:
+When the target repository has a clean working tree and ignores `.kerno/` in `.gitignore`, you can manage a dedicated task worktree under `.kerno/worktrees/<task_id>` on branch `kerno/<task_id>`:
 
 ```powershell
-# 1. Create an isolated worktree (refuses dirty repos or unignored .autofoundry/ paths)
-.\.venv\Scripts\autofoundry.exe workspace create <task_id> --repo .
+# 1. Create an isolated worktree (refuses dirty repos or unignored .kerno/ paths)
+.\.venv\Scripts\kerno.exe workspace create <task_id> --repo .
 
 # 2. Inspect worktree status (read-only)
-.\.venv\Scripts\autofoundry.exe workspace status <task_id> --repo .
+.\.venv\Scripts\kerno.exe workspace status <task_id> --repo .
 
 # 3. Validate a local patch without applying it (returns patch_sha256)
-.\.venv\Scripts\autofoundry.exe workspace apply-check <task_id> --patch path/to/change.patch --repo .
+.\.venv\Scripts\kerno.exe workspace apply-check <task_id> --patch path/to/change.patch --repo .
 
 # 4. Explicitly apply the exact SHA-256-verified patch inside the task worktree
-.\.venv\Scripts\autofoundry.exe workspace apply <task_id> --patch path/to/change.patch --expected-sha256 <sha256> --repo .
+.\.venv\Scripts\kerno.exe workspace apply <task_id> --patch path/to/change.patch --expected-sha256 <sha256> --repo .
 
 # 5. Safely remove a clean managed worktree (never force-removes or deletes ignored files)
-.\.venv\Scripts\autofoundry.exe workspace remove <task_id> --repo .
+.\.venv\Scripts\kerno.exe workspace remove <task_id> --repo .
 ```
 
 `workspace apply-check` and `workspace apply` read the patch file as data (rejecting symlinks, non-regular files, and patches larger than `1_048_576` bytes), pipe bytes over `stdin` with `shell=False`, never pass `--unsafe-paths`, and never run tests, commit, merge, or push. `workspace apply` requires a clean worktree, a matching 64-character hex SHA-256 digest, and a passing `git apply --check` immediately before applying.

@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from pydantic import SecretStr
 
-from autofoundry import (
+from kerno import (
     AgentResult,
     AgentRole,
     CancellationToken,
@@ -35,8 +35,8 @@ from autofoundry import (
     TokenUsage,
     WorkflowState,
 )
-from autofoundry.cli import main as cli_main
-from autofoundry.providers.gemini import GeminiHttpRequest, GeminiHttpResponse
+from kerno.cli import main as cli_main
+from kerno.providers.gemini import GeminiHttpRequest, GeminiHttpResponse
 
 pytestmark = pytest.mark.integration
 

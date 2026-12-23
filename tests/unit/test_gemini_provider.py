@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 from pydantic import SecretStr
 
-from autofoundry.errors import (
+from kerno.errors import (
     ProviderAuthenticationError,
     ProviderCancelledError,
     ProviderConnectionError,
@@ -24,14 +24,14 @@ from autofoundry.errors import (
     ProviderResponseError,
     ProviderTimeoutError,
 )
-from autofoundry.models import (
+from kerno.models import (
     AgentResult,
     AgentRole,
     ProviderRequest,
     ResultStatus,
     WorkflowState,
 )
-from autofoundry.providers import (
+from kerno.providers import (
     CancellableProviderAdapter,
     CancellationToken,
     GeminiHttpRequest,
@@ -40,7 +40,7 @@ from autofoundry.providers import (
     ProviderAdapter,
     ProviderDiagnostics,
 )
-from autofoundry.providers.gemini import _default_transport
+from kerno.providers.gemini import _default_transport
 
 pytestmark = pytest.mark.unit
 
@@ -285,12 +285,12 @@ def test_execute_rejects_malformed_artifacts_without_coercion(bad_artifacts: Any
 def test_settings_gemini_model_default_and_env_override(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from autofoundry.config import Settings
+    from kerno.config import Settings
 
-    monkeypatch.delenv("AUTOFOUNDRY_GEMINI_MODEL", raising=False)
+    monkeypatch.delenv("KERNO_GEMINI_MODEL", raising=False)
     assert Settings.from_env().gemini_model == "gemini-3.5-flash-lite"
 
-    monkeypatch.setenv("AUTOFOUNDRY_GEMINI_MODEL", "gemini-custom-test")
+    monkeypatch.setenv("KERNO_GEMINI_MODEL", "gemini-custom-test")
     assert Settings.from_env().gemini_model == "gemini-custom-test"
 
 

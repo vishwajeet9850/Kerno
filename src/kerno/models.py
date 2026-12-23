@@ -1,4 +1,4 @@
-"""Strict Pydantic v2 domain models for AUTOFOUNDRY tasks, events, and agent results."""
+"""Strict Pydantic v2 domain models for KERNO tasks, events, and agent results."""
 
 from __future__ import annotations
 
@@ -260,7 +260,7 @@ class WorkflowState(StrEnum):
 
 
 class AgentRole(StrEnum):
-    """Logical roles participating in an AUTOFOUNDRY task lifecycle."""
+    """Logical roles participating in an KERNO task lifecycle."""
 
     ORCHESTRATOR = "orchestrator"
     ARCHITECT = "architect"
@@ -474,7 +474,7 @@ class ProviderResponse(BaseModel):
 
 
 class TaskRecord(BaseModel):
-    """Current materialized state projection of an AUTOFOUNDRY task."""
+    """Current materialized state projection of an KERNO task."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 

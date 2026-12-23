@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from autofoundry import (
+from kerno import (
     AgentResult,
     AgentRole,
     EventType,
@@ -20,7 +20,7 @@ from autofoundry import (
     SQLiteTaskEventStore,
     WorkflowState,
 )
-from autofoundry.cli import main as cli_main
+from kerno.cli import main as cli_main
 
 pytestmark = pytest.mark.integration
 
@@ -200,7 +200,7 @@ def test_cli_end_to_end_and_subprocess_restart(
         [
             sys.executable,
             "-m",
-            "autofoundry.cli",
+            "kerno.cli",
             "--db",
             str(db_path),
             "--json",

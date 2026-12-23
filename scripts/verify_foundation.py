@@ -14,7 +14,7 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
-from autofoundry import (
+from kerno import (
     AgentResult,
     AgentRole,
     InvalidStateTransitionError,
@@ -28,7 +28,7 @@ from autofoundry import (
 
 def run_verification() -> None:
     """Run Task E verification assertions in an isolated temp workspace."""
-    with tempfile.TemporaryDirectory(prefix="autofoundry_verify_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="kerno_verify_") as tmp:
         db_path = Path(tmp) / "foundation.db"
 
         # Session 1: Create task, record agent event, valid transition, invalid rejection
@@ -37,7 +37,7 @@ def run_verification() -> None:
         orch_one = Orchestrator(store_one, providers={"mock": MockProvider()})
 
         created = orch_one.create_task(
-            "Verify AUTOFOUNDRY foundation",
+            "Verify KERNO foundation",
             "End-to-end check of deterministic workflow and persistent SQLite event log.",
             task_id="verify-task-001",
         )

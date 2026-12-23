@@ -1,9 +1,9 @@
-"""Deterministic workflow state machine for AUTOFOUNDRY tasks."""
+"""Deterministic workflow state machine for KERNO tasks."""
 
 from __future__ import annotations
 
-from autofoundry.errors import InvalidStateTransitionError, RetryLimitExceededError
-from autofoundry.models import TaskRecord, WorkflowState
+from kerno.errors import InvalidStateTransitionError, RetryLimitExceededError
+from kerno.models import TaskRecord, WorkflowState
 
 TERMINAL_STATES: frozenset[WorkflowState] = frozenset(
     {

@@ -24,14 +24,14 @@ import urllib.parse
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from autofoundry.errors import (
+from kerno.errors import (
     ProviderCancelledError,
     ProviderConnectionError,
     ProviderResponseError,
     ProviderTimeoutError,
 )
-from autofoundry.providers.base import CancellationToken
-from autofoundry.security import redact_text
+from kerno.providers.base import CancellationToken
+from kerno.security import redact_text
 
 _MAX_REDIRECTS = 5
 _READ_CHUNK_BYTES = 65536

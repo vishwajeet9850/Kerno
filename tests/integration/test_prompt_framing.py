@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from autofoundry import (
+from kerno import (
     AgentResult,
     AgentRole,
     MockProvider,
@@ -19,7 +19,7 @@ from autofoundry import (
     SQLiteTaskEventStore,
     WorkflowState,
 )
-from autofoundry.cli import main as cli_main
+from kerno.cli import main as cli_main
 
 pytestmark = pytest.mark.integration
 
@@ -201,7 +201,7 @@ def test_cli_prompt_framing_with_adversarial_arguments(
             captured_prompts.append(request.prompt)
             return super().execute(request)
 
-    monkeypatch.setattr("autofoundry.cli.MockProvider", lambda: RecordingMock())
+    monkeypatch.setattr("kerno.cli.MockProvider", lambda: RecordingMock())
 
     assert (
         cli_main(

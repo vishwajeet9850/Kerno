@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from pydantic import SecretStr
 
-from autofoundry import (
+from kerno import (
     AgentResult,
     AgentRole,
     AnthropicProvider,
@@ -30,8 +30,8 @@ from autofoundry import (
     SQLiteTaskEventStore,
     WorkflowState,
 )
-from autofoundry.cli import main as cli_main
-from autofoundry.providers.anthropic import AnthropicHttpRequest, AnthropicHttpResponse
+from kerno.cli import main as cli_main
+from kerno.providers.anthropic import AnthropicHttpRequest, AnthropicHttpResponse
 
 pytestmark = pytest.mark.integration
 
@@ -542,7 +542,7 @@ def test_cli_review_changes_requested_and_failed_actions(
             )
         ],
     )
-    monkeypatch.setattr("autofoundry.cli.MockProvider", lambda: cr_provider)
+    monkeypatch.setattr("kerno.cli.MockProvider", lambda: cr_provider)
 
     rc_cr = cli_main(
         ["--db", str(db_path), "--json", "task", "review", "rev-cr", "--provider", "mock"]
@@ -564,7 +564,7 @@ def test_cli_review_changes_requested_and_failed_actions(
             )
         ],
     )
-    monkeypatch.setattr("autofoundry.cli.MockProvider", lambda: fail_provider)
+    monkeypatch.setattr("kerno.cli.MockProvider", lambda: fail_provider)
 
     rc_fail = cli_main(
         ["--db", str(db_path), "--json", "task", "review", "rev-cr", "--provider", "mock"]
@@ -631,7 +631,7 @@ def test_cli_review_exhausted_retry_budget_omits_revise_action(
             )
         ],
     )
-    monkeypatch.setattr("autofoundry.cli.MockProvider", lambda: cr_no_rec)
+    monkeypatch.setattr("kerno.cli.MockProvider", lambda: cr_no_rec)
 
     rc = cli_main(
         ["--db", str(db_path), "--json", "task", "review", "rev-nr", "--provider", "mock"]
@@ -641,7 +641,7 @@ def test_cli_review_exhausted_retry_budget_omits_revise_action(
     assert out["state"] == WorkflowState.REVIEWING.value
     assert "revise" not in out["next_actions"]
     assert "verify" not in out["next_actions"]
-    assert out["next_actions"]["fail"] == "autofoundry task transition rev-nr --to FAILED"
+    assert out["next_actions"]["fail"] == "kerno task transition rev-nr --to FAILED"
 
     # Also verify recommending IMPLEMENTING directly with max_retries=0 is rejected.
     cr_rec_impl = MockProvider(
@@ -655,7 +655,7 @@ def test_cli_review_exhausted_retry_budget_omits_revise_action(
             )
         ],
     )
-    monkeypatch.setattr("autofoundry.cli.MockProvider", lambda: cr_rec_impl)
+    monkeypatch.setattr("kerno.cli.MockProvider", lambda: cr_rec_impl)
 
     rc_rej = cli_main(
         ["--db", str(db_path), "--json", "task", "review", "rev-nr", "--provider", "mock"]

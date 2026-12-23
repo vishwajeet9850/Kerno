@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from pydantic import SecretStr
 
-from autofoundry import (
+from kerno import (
     AgentResult,
     AgentRole,
     AnthropicProvider,
@@ -25,8 +25,8 @@ from autofoundry import (
     SQLiteTaskEventStore,
     WorkflowState,
 )
-from autofoundry.cli import main as cli_main
-from autofoundry.providers.anthropic import AnthropicHttpRequest, AnthropicHttpResponse
+from kerno.cli import main as cli_main
+from kerno.providers.anthropic import AnthropicHttpRequest, AnthropicHttpResponse
 
 pytestmark = pytest.mark.integration
 
@@ -84,9 +84,9 @@ def test_cli_plan_mock_persists_holds_implementing_and_requires_human_approval(
     assert out["plan"]["status"] == ResultStatus.SUCCESS.value
     assert out["usage"] is not None
     assert out["usage_missing"] is False
-    assert out["next_actions"]["approve"] == "autofoundry task approve plan-1"
-    assert out["next_actions"]["revise"] == "autofoundry task reject plan-1 --return-to-planning"
-    assert out["next_actions"]["reject"] == "autofoundry task reject plan-1"
+    assert out["next_actions"]["approve"] == "kerno task approve plan-1"
+    assert out["next_actions"]["revise"] == "kerno task reject plan-1 --return-to-planning"
+    assert out["next_actions"]["reject"] == "kerno task reject plan-1"
 
     # Re-open from a fresh store to prove restart persistence.
     store = SQLiteTaskEventStore(db_path)
@@ -425,7 +425,7 @@ def test_cli_plan_failed_result_exits_nonzero_and_keeps_planning_state(
             )
         ],
     )
-    monkeypatch.setattr("autofoundry.cli.MockProvider", lambda: fake_provider)
+    monkeypatch.setattr("kerno.cli.MockProvider", lambda: fake_provider)
 
     rc = cli_main(
         ["--db", str(db_path), "--json", "task", "plan", "plan-fail", "--provider", "mock"]

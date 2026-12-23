@@ -1,4 +1,4 @@
-# AUTOFOUNDRY — Proposed System Architecture
+# KERNO — Proposed System Architecture
 
 > **Status:** Foundation Sprint (Milestone 0)  
 > Sections explicitly mark what is **[Implemented in M0]** versus **[Target Architecture for M1+]**.
@@ -7,7 +7,7 @@
 
 ## 1. Architectural Thesis
 
-AUTOFOUNDRY separates autonomous software engineering into four strictly isolated planes:
+KERNO separates autonomous software engineering into four strictly isolated planes:
 
 1. **Deterministic Control Plane (Python 3.12+):** Owns task state machine, append-only event log, retry ceilings, budget tracking, scheduling, and approval gates. **Zero LLM decision logic executes state mutations directly.**
 2. **Modular Provider Plane (`ProviderAdapter`):** Stateless, replaceable adapters translating normalized Pydantic requests into official provider API calls (or offline `MockProvider` responses).
@@ -22,16 +22,16 @@ Dependencies point **inward only** toward domain models and abstract ports, foll
 
 To prevent premature packaging overhead during the Foundation Sprint while preserving clear future extraction seams (see [ADR-0002](./adr/0002-repository-layout-and-modular-monolith-start.md)):
 
-- **`src/autofoundry/` [Implemented in M0 / Hardened in M0.2]:** Cohesive Python package containing internal subpackages aligned with future split targets:
-  - `autofoundry.models` — Pydantic v2 domain schemas (`TaskRecord`, `WorkflowState`, `TaskEvent`, `AgentResult`, `ReviewFinding`, `TokenUsage`, `ProviderRequest`, `ProviderResponse`, `ProviderFailureMetadata`; `AgentMessage` is planned for M1).
-  - `autofoundry.state_machine` — Pure deterministic workflow transition table and validation guards.
-  - `autofoundry.auth` — Approval authorization boundary (`ApprovalAuthorizer`, `AuthorizationResult`, and local-CLI `TrustedLocalUserAuthorizer`).
-  - `autofoundry.security` — Secret-redaction filters (`redact_text`, `redact_value`, `RedactingLogFilter`) protecting logs, exceptions, and all persisted SQLite text/JSON fields.
-  - `autofoundry.storage` — `TaskEventStore` protocol and thread-safe `SQLiteTaskEventStore` implementation with optimistic CAS.
-  - `autofoundry.providers` — `ProviderAdapter` protocol and deterministic `MockProvider`.
-  - `autofoundry.orchestrator` — `Orchestrator` service coordinating tasks, human approvals, transitions, events, and provider calls.
-  - `autofoundry.config` — Environment-backed `Settings` with `SecretStr` credential slots and `ConfigError` validation.
-  - `autofoundry.cli` — CLI entry point (`autofoundry`).
+- **`src/kerno/` [Implemented in M0 / Hardened in M0.2]:** Cohesive Python package containing internal subpackages aligned with future split targets:
+  - `kerno.models` — Pydantic v2 domain schemas (`TaskRecord`, `WorkflowState`, `TaskEvent`, `AgentResult`, `ReviewFinding`, `TokenUsage`, `ProviderRequest`, `ProviderResponse`, `ProviderFailureMetadata`; `AgentMessage` is planned for M1).
+  - `kerno.state_machine` — Pure deterministic workflow transition table and validation guards.
+  - `kerno.auth` — Approval authorization boundary (`ApprovalAuthorizer`, `AuthorizationResult`, and local-CLI `TrustedLocalUserAuthorizer`).
+  - `kerno.security` — Secret-redaction filters (`redact_text`, `redact_value`, `RedactingLogFilter`) protecting logs, exceptions, and all persisted SQLite text/JSON fields.
+  - `kerno.storage` — `TaskEventStore` protocol and thread-safe `SQLiteTaskEventStore` implementation with optimistic CAS.
+  - `kerno.providers` — `ProviderAdapter` protocol and deterministic `MockProvider`.
+  - `kerno.orchestrator` — `Orchestrator` service coordinating tasks, human approvals, transitions, events, and provider calls.
+  - `kerno.config` — Environment-backed `Settings` with `SecretStr` credential slots and `ConfigError` validation.
+  - `kerno.cli` — CLI entry point (`kerno`).
 - **`packages/` & `apps/` [Target Extraction Boundaries for M1+]:** Documented monorepo targets (`orchestrator`, `providers`, `agent_runtime`, `verification`, `project_memory`, `apps/backend`, `apps/frontend`) into which modules graduate only when an independent deployment boundary or dependency isolation requirement justifies separate distribution artifacts.
 
 ---
@@ -100,7 +100,7 @@ SQLite runs in **WAL mode** (`PRAGMA journal_mode=WAL`) with `PRAGMA foreign_key
 2. **`task_events` (Append-Only Event Log):** Stores `sequence_id` (monotonic integer PK), `event_id` (UUID), `task_id` (FK), `event_type`, `from_state`, `to_state`, `actor`, redacted `payload_json`, and `created_at`. SQLite triggers block SQL `UPDATE`/`DELETE` at the schema level (application/DB-level append-only enforcement; cryptographic tamper-evidence is deferred to M2+).
 
 ### 4.2 Restart Recovery Flow [Implemented in M0]
-When AUTOFOUNDRY restarts:
+When KERNO restarts:
 1. A new `Orchestrator` instance attaches to the SQLite database via `SQLiteTaskEventStore`.
 2. `get_task(task_id)` and `get_events(task_id)` restore exact workflow state, retry counters, and complete structured agent/provider history (including persisted `TokenUsage`, `raw_response_id`, `latency_ms`, and `PROVIDER_FAILED` events).
 3. *[Planned for M1+]* Projection-vs-event-log integrity reconciliation and forward SQLite schema migration execution (`schema_migrations` currently validates version compatibility `<= 1` and defers automated v1->v2 migrations to M1).
@@ -150,7 +150,7 @@ The orchestrator invokes models strictly through `ProviderAdapter`:
                                   v
 +-------------------------------------------------------------------+
 | ISOLATED EXECUTION SANDBOX (Git Worktree + Docker Container)      |
-|  - Mounted workspace: .worktrees/<task_id> on branch af/<task_id> |
+|  - Mounted workspace: .worktrees/<task_id> on branch kerno/<task_id> |
 |  - Restricted filesystem & non-root user                          |
 |  - Default-deny outbound network (allowlist package proxies only) |
 |  - Command allowlist + timeout + resource limits                  |

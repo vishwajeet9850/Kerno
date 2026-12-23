@@ -1,6 +1,6 @@
-# Contributing to AUTOFOUNDRY
+# Contributing to KERNO
 
-Thank you for contributing to **AUTOFOUNDRY**. We optimize for engineering correctness, security, and maintainability over hasty feature velocity.
+Thank you for contributing to **KERNO**. We optimize for engineering correctness, security, and maintainability over hasty feature velocity.
 
 ## Development Setup (Milestone 0)
 

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from autofoundry import (
+from kerno import (
     AgentResult,
     AgentRole,
     EventType,
@@ -22,8 +22,8 @@ from autofoundry import (
     TaskRecord,
     WorkflowState,
 )
-from autofoundry.cli import main as cli_main
-from autofoundry.models import utc_now
+from kerno.cli import main as cli_main
+from kerno.models import utc_now
 
 pytestmark = pytest.mark.integration
 

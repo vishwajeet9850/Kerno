@@ -2,7 +2,7 @@
 
 Creates, inspects, safely removes, runs read-only ``git apply --check``, and
 explicitly applies SHA-256-verified patches inside dedicated Git worktrees under
-``<repo>/.autofoundry/worktrees/<task_id>`` on branch ``af/<task_id>``.
+``<repo>/.kerno/worktrees/<task_id>`` on branch ``kerno/<task_id>``.
 
 Scope boundaries:
 - Uses explicit ``git`` subprocess argument lists with ``shell=False``.
@@ -27,8 +27,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from autofoundry.errors import WorkspaceError
-from autofoundry.security import redact_text
+from kerno.errors import WorkspaceError
+from kerno.security import redact_text
 
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -42,10 +42,10 @@ _RESERVED_NAMES = frozenset(
         *(f"lpt{i}" for i in range(1, 10)),
     }
 )
-_MANAGED_DIR_NAME = ".autofoundry"
+_MANAGED_DIR_NAME = ".kerno"
 _WORKTREES_SUBDIR = "worktrees"
 _META_SUBDIR = "worktree-meta"
-_BRANCH_PREFIX = "af/"
+_BRANCH_PREFIX = "kerno/"
 _GIT_TIMEOUT_SECONDS = 30.0
 # Maximum patch size accepted by ``workspace apply-check`` (1 MiB).
 MAX_PATCH_BYTES = 1_048_576
@@ -254,7 +254,7 @@ def _assert_within_root(root: Path, candidate: Path, *, label: str) -> Path:
 
 
 class GitWorktreeManager:
-    """Manages isolated per-task Git worktrees under ``.autofoundry/worktrees/``."""
+    """Manages isolated per-task Git worktrees under ``.kerno/worktrees/``."""
 
     def __init__(self, repo_path: Path | str, *, git_timeout_seconds: float = _GIT_TIMEOUT_SECONDS):
         self._input_repo_path = Path(repo_path)
@@ -428,7 +428,7 @@ class GitWorktreeManager:
             ) from exc
 
     def create(self, task_id: str) -> WorkspaceInfo:
-        """Create a clean isolated worktree and branch ``af/<task_id>`` from HEAD."""
+        """Create a clean isolated worktree and branch ``kerno/<task_id>`` from HEAD."""
         safe_id = validate_task_id(task_id)
         repo_root, _main_wt = self._resolve_repo_root()
         worktrees_root, worktree_path, meta_root, meta_path = self._managed_paths(
@@ -445,12 +445,12 @@ class GitWorktreeManager:
         if not self._is_git_ignored(repo_root, worktree_path):
             raise WorkspaceError(
                 f"Managed worktree path '{worktree_path.relative_to(repo_root).as_posix()}' "
-                "is not ignored by Git (add '.autofoundry/' to .gitignore)."
+                "is not ignored by Git (add '.kerno/' to .gitignore)."
             )
         if not self._is_git_ignored(repo_root, meta_path):
             raise WorkspaceError(
                 f"Managed metadata path '{meta_path.relative_to(repo_root).as_posix()}' "
-                "is not ignored by Git (add '.autofoundry/' to .gitignore)."
+                "is not ignored by Git (add '.kerno/' to .gitignore)."
             )
 
         base_sha = self._run_git(["rev-parse", "--verify", "HEAD"], cwd=repo_root).stdout.strip()

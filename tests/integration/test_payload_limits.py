@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from pydantic import SecretStr, ValidationError
 
-from autofoundry import (
+from kerno import (
     AgentResult,
     AgentRole,
     AnthropicProvider,
@@ -28,7 +28,7 @@ from autofoundry import (
     TokenUsage,
     WorkflowState,
 )
-from autofoundry.models import (
+from kerno.models import (
     MAX_FINDING_EVIDENCE_BYTES,
     MAX_FINDING_LOCATION_BYTES,
     MAX_FINDING_MESSAGE_BYTES,
@@ -47,7 +47,7 @@ from autofoundry.models import (
     MAX_RESULT_SUMMARY_BYTES,
     format_validation_error,
 )
-from autofoundry.providers.anthropic import AnthropicHttpRequest, AnthropicHttpResponse
+from kerno.providers.anthropic import AnthropicHttpRequest, AnthropicHttpResponse
 
 pytestmark = pytest.mark.integration
 
@@ -465,7 +465,7 @@ def test_anthropic_adapter_rejects_oversized_result_without_echoing_secret_or_in
 def test_bounded_json_byte_check_stops_early_and_matches_exact_sizing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from autofoundry import models as m
+    from kerno import models as m
 
     # 1. Exact UTF-8 JSON sizing parity including escapes, multibyte chars, and shared refs.
     shared = {"emoji": "🚀", "quote": 'a"b\\c\n', "flag": True, "none": None, "num": 42}

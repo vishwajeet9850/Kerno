@@ -8,7 +8,7 @@ import re
 
 import pytest
 
-from autofoundry import (
+from kerno import (
     ConfigError,
     ProviderError,
     RedactingLogFilter,
@@ -16,7 +16,7 @@ from autofoundry import (
     redact_text,
     redact_value,
 )
-from autofoundry.security import escape_untrusted_input, wrap_untrusted_input
+from kerno.security import escape_untrusted_input, wrap_untrusted_input
 
 pytestmark = pytest.mark.unit
 
@@ -75,11 +75,11 @@ def test_settings_never_exposes_secrets_in_repr_str_or_json(
 def test_settings_from_env_invalid_values_raise_config_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("AUTOFOUNDRY_MAX_RETRIES", "not-an-int")
-    with pytest.raises(ConfigError, match="AUTOFOUNDRY_MAX_RETRIES"):
+    monkeypatch.setenv("KERNO_MAX_RETRIES", "not-an-int")
+    with pytest.raises(ConfigError, match="KERNO_MAX_RETRIES"):
         Settings.from_env()
 
-    monkeypatch.setenv("AUTOFOUNDRY_MAX_RETRIES", "99")
+    monkeypatch.setenv("KERNO_MAX_RETRIES", "99")
     with pytest.raises(ConfigError, match="Invalid configuration"):
         Settings.from_env()
 
@@ -91,11 +91,11 @@ def test_provider_error_and_logging_filter_redact_secrets(
     assert FAKE_OPENAI not in str(err)
     assert "[REDACTED]" in str(err)
 
-    test_logger = logging.getLogger("autofoundry.test_redaction")
+    test_logger = logging.getLogger("kerno.test_redaction")
     flt = RedactingLogFilter()
     test_logger.addFilter(flt)
     try:
-        with caplog.at_level(logging.WARNING, logger="autofoundry.test_redaction"):
+        with caplog.at_level(logging.WARNING, logger="kerno.test_redaction"):
             test_logger.warning("Failed call using %s and %s", FAKE_ANTHROPIC, FAKE_BEARER)
         assert FAKE_ANTHROPIC not in caplog.text
         assert "fake_bearer_token" not in caplog.text

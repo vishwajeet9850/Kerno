@@ -1,8 +1,8 @@
-# AUTOFOUNDRY — Provider Integration Feasibility & Compliance Matrix
+# KERNO — Provider Integration Feasibility & Compliance Matrix
 
 > **Investigation Date:** December 2026  
-> **Policy Rule:** AUTOFOUNDRY must NEVER extract consumer subscription OAuth tokens, circumvent usage caps, reverse-engineer private backend endpoints, build unauthorized OAuth proxies, or expose API keys in source code or logs.  
-> **Current Implementation Status (Kerno — Milestone 1-A & 1-B In Progress):** Offline-verified adapters are implemented for `MockProvider`, `GeminiProvider`, `OpenAIProvider`, and `AnthropicProvider` behind the shared abortable HTTPS transport (`src/autofoundry/providers/_http.py`). Live Architect, Developer, and Reviewer calls succeeded with `gemini-3.5-flash-lite` (`responseJsonSchema` structured output); live OpenAI and Anthropic API checks, cloud IAM/ADC wiring, and streaming/async contracts remain pending.
+> **Policy Rule:** KERNO must NEVER extract consumer subscription OAuth tokens, circumvent usage caps, reverse-engineer private backend endpoints, build unauthorized OAuth proxies, or expose API keys in source code or logs.  
+> **Current Implementation Status (Kerno — Milestone 1-A & 1-B In Progress):** Offline-verified adapters are implemented for `MockProvider`, `GeminiProvider`, `OpenAIProvider`, and `AnthropicProvider` behind the shared abortable HTTPS transport (`src/kerno/providers/_http.py`). Live Architect, Developer, and Reviewer calls succeeded with `gemini-3.5-flash-lite` (`responseJsonSchema` structured output); live OpenAI and Anthropic API checks, cloud IAM/ADC wiring, and streaming/async contracts remain pending.
 
 ---
 
@@ -26,9 +26,9 @@ A critical architectural reality uncovered during research is the sharp legal an
   1. **OpenAI Platform API Key (`OPENAI_API_KEY`):** Standard usage-based pay-per-token billing; follows API organization data retention/privacy settings (API traffic is not used to train models by default). Officially supported for headless runners, CI/CD, and third-party server backends. Also supported by Codex CLI via `printenv OPENAI_API_KEY | codex login --with-api-key`.
   2. **Sign in with ChatGPT (OAuth):** Intended for local interactive Codex Desktop/CLI/IDE and Codex Cloud under ChatGPT Plus/Pro/Team/Enterprise workspace RBAC and retention settings.
 - **Commercial/Third-Party Feasibility & Limitations:**
-  - **Direct OpenAI Responses API via API Key (BYOK or Platform Account):** **Fully feasible and recommended** for AUTOFOUNDRY Architect role.
+  - **Direct OpenAI Responses API via API Key (BYOK or Platform Account):** **Fully feasible and recommended** for KERNO Architect role.
   - **Codex CLI in Local Mode:** Feasible locally if user runs unmodified `codex` with their own `OPENAI_API_KEY` or interactive `codex login`.
-  - **Embedding ChatGPT Subscription Auth in Commercial SaaS:** **Not assumed/Prohibited without explicit OpenAI partner/client authorization**; extracting `~/.codex/auth.json` tokens into AUTOFOUNDRY's backend proxy is strictly forbidden.
+  - **Embedding ChatGPT Subscription Auth in Commercial SaaS:** **Not assumed/Prohibited without explicit OpenAI partner/client authorization**; extracting `~/.codex/auth.json` tokens into KERNO's backend proxy is strictly forbidden.
 
 ### 2.2 Google Gemini
 - **Verified Official Sources:**
@@ -40,7 +40,7 @@ A critical architectural reality uncovered during research is the sharp legal an
   2. **Gemini API Key / Google AI Studio Auth Keys (`GEMINI_API_KEY` / `AQ-...` service-account-bound keys):** Official developer key path (`x-goog-api-key` header). Note Google APIs & Gemini API Additional Terms: free-tier usage may be subject to human review/product improvement depending on plan, and apps serving users in EEA/UK/Switzerland require Paid Services.
   3. **Gemini CLI Personal/Workspace Google OAuth ("Login with Google"):** Interactive local developer CLI authentication mapped to individual Google AI Pro/Ultra or Gemini Code Assist quotas.
 - **Commercial/Third-Party Feasibility & Limitations:**
-  - **Vertex AI & Paid Gemini API Keys:** **Fully feasible and recommended** for AUTOFOUNDRY Primary Developer role (Vertex AI strongly preferred for commercial cloud / enterprise data governance).
+  - **Vertex AI & Paid Gemini API Keys:** **Fully feasible and recommended** for KERNO Primary Developer role (Vertex AI strongly preferred for commercial cloud / enterprise data governance).
   - **Wrapping Gemini CLI Personal OAuth in Server Backends:** **Unsupported / Prohibited** for multi-tenant headless server wrapping (note also Runfusion/Fusion deprecated its Gemini CLI/Antigravity OAuth integration while keeping Gemini API key and Vertex AI paths active).
 
 ### 2.3 Anthropic Claude
@@ -63,7 +63,7 @@ A critical architectural reality uncovered during research is the sharp legal an
 
 ## 3. Provider Integration Feasibility Matrix
 
-| Provider & Path | Target AUTOFOUNDRY Role | Auth Mechanism | Local OSS Mode | Commercial / Multi-Tenant SaaS | Data Privacy / Training Default | Verdict |
+| Provider & Path | Target KERNO Role | Auth Mechanism | Local OSS Mode | Commercial / Multi-Tenant SaaS | Data Privacy / Training Default | Verdict |
 | --- | --- | --- | --- | --- | --- | --- |
 | **OpenAI Responses API** | Product Architect | `OPENAI_API_KEY` (BYOK or Platform Org) | Supported | **Supported** | Not used for training by default (API terms) | **PRIMARY (M1)** |
 | **Azure OpenAI / Enterprise Gateway** | Product Architect | Azure Entra ID / Gateway Key | Supported | **Supported** | Enterprise isolation & SLA | **SUPPORTED (M3+)** |
@@ -78,10 +78,10 @@ A critical architectural reality uncovered during research is the sharp legal an
 
 ---
 
-## 4. Technical Design Consequences for AUTOFOUNDRY
+## 4. Technical Design Consequences for KERNO
 
 1. **Pure Protocol Boundary (`ProviderAdapter`):**
-   Core orchestration interacts only with `autofoundry.providers.base.ProviderAdapter`. Replacing OpenAI with Azure OpenAI, Gemini API with Vertex AI, or Anthropic Messages API with Amazon Bedrock requires zero changes to the state machine, event log, or task pipeline.
+   Core orchestration interacts only with `kerno.providers.base.ProviderAdapter`. Replacing OpenAI with Azure OpenAI, Gemini API with Vertex AI, or Anthropic Messages API with Amazon Bedrock requires zero changes to the state machine, event log, or task pipeline.
 2. **BYOK + Encrypted Credential Vault (Future M1/M3):**
    In self-hosted and SaaS deployments, users supply their own official API keys (BYOK) or cloud IAM credentials—or link organizational billing via official flows like Claude Platform OAuth—stored encrypted at rest and never exposed to agent sandboxes.
 3. **Offline `MockProvider` First (Implemented in M0):**
@@ -96,7 +96,7 @@ A critical architectural reality uncovered during research is the sharp legal an
 To ensure provider credentials and live LLM execution are never exposed to unguarded prompts or oversized/unvalidated outputs, Milestone 1 is strictly split into two gated phases:
 
 ### Milestone 1-A — Provider Infrastructure & Connectivity *(Kerno — In Progress)*
-- Official provider adapters implementing `ProviderAdapter`, `CancellableProviderAdapter`, and `ProviderDiagnostics` behind the shared abortable HTTPS transport (`src/autofoundry/providers/_http.py`):
+- Official provider adapters implementing `ProviderAdapter`, `CancellableProviderAdapter`, and `ProviderDiagnostics` behind the shared abortable HTTPS transport (`src/kerno/providers/_http.py`):
   - **Implemented (offline-verified):**
     - `GeminiProvider` (`generativelanguage.googleapis.com/v1beta`, `x-goog-api-key` header, default model `gemini-3.5-flash-lite`, `generationConfig.responseJsonSchema`)
     - `OpenAIProvider` (`POST https://api.openai.com/v1/responses`, `GET https://api.openai.com/v1/models/{model}`, `Authorization: Bearer` header, Responses API `output_text` & `usage` parsing)
@@ -104,11 +104,11 @@ To ensure provider credentials and live LLM execution are never exposed to ungua
   - **Pending:** cloud IAM/ADC wiring and streaming/async contracts.
 - Official authentication wiring (API keys via `SecretStr` settings; zero consumer OAuth token extraction).
 - Per-role model configuration and `cross_family` routing validation *(pending)*.
-- Opt-in live connectivity probes (`autofoundry doctor --provider {mock,gemini,openai,anthropic} [--live]`; live Gemini `gemini-3.5-flash-lite` Architect/Developer/Reviewer calls succeeded; live OpenAI and Anthropic API checks not yet executed).
+- Opt-in live connectivity probes (`kerno doctor --provider {mock,gemini,openai,anthropic} [--live]`; live Gemini `gemini-3.5-flash-lite` Architect/Developer/Reviewer calls succeeded; live OpenAI and Anthropic API checks not yet executed).
 - Observed `TokenUsage` tracking (explicit `usage=None` when omitted) and externalized cost accounting *(pricing catalog pending)*.
 - Structured retryable vs. fatal provider error handling (`PROVIDER_FAILED` audit persistence) and bounded `RetryPolicy`.
 - **Provider Contract Preflight Validation (Implemented):** Verifies on every provider response that `response.request_id == request.request_id`, `response.provider_name == invoked_adapter.name`, `response.model_name == invoked_adapter.model_name`, and `response.agent_result.role == request.role`.
-- **Single-Step Planning CLI (Implemented, offline-verified):** `autofoundry task plan <task_id> --provider {mock,gemini,openai,anthropic} [--prompt TEXT]` submits exactly one `ARCHITECT` planning request to the explicitly selected provider, validates and persists the structured `AgentResult`, holds any `IMPLEMENTING` recommendation, and pauses in `AWAITING_APPROVAL` for explicit human `approve` / `reject` (no automatic routing, multi-step loops, code edits, or tools).
+- **Single-Step Planning CLI (Implemented, offline-verified):** `kerno task plan <task_id> --provider {mock,gemini,openai,anthropic} [--prompt TEXT]` submits exactly one `ARCHITECT` planning request to the explicitly selected provider, validates and persists the structured `AgentResult`, holds any `IMPLEMENTING` recommendation, and pauses in `AWAITING_APPROVAL` for explicit human `approve` / `reject` (no automatic routing, multi-step loops, code edits, or tools).
 
 ### Milestone 1-B — Controlled Prompt Execution & Security Guardrails
 - Actual user-prompt execution through the multi-role orchestration loop.

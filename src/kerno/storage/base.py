@@ -1,4 +1,4 @@
-"""Abstract persistence boundary for AUTOFOUNDRY tasks and append-only event logs."""
+"""Abstract persistence boundary for KERNO tasks and append-only event logs."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Protocol, runtime_checkable
 
-from autofoundry.models import TaskEvent, TaskRecord, WorkflowState
+from kerno.models import TaskEvent, TaskRecord, WorkflowState
 
 
 @runtime_checkable

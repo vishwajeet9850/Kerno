@@ -15,7 +15,7 @@ from typing import Any
 
 from pydantic import SecretStr, ValidationError
 
-from autofoundry.errors import (
+from kerno.errors import (
     ProviderAuthenticationError,
     ProviderCancelledError,
     ProviderConnectionError,
@@ -24,7 +24,7 @@ from autofoundry.errors import (
     ProviderResponseError,
     ProviderTimeoutError,
 )
-from autofoundry.models import (
+from kerno.models import (
     AgentResult,
     AgentRole,
     ProviderConnectivityReport,
@@ -35,7 +35,7 @@ from autofoundry.models import (
     WorkflowState,
     format_validation_error,
 )
-from autofoundry.providers._http import (
+from kerno.providers._http import (
     ConnectionFactory,
     DisallowedRedirectError,
     HttpRequest,
@@ -45,8 +45,8 @@ from autofoundry.providers._http import (
     origin,
     redact_secret_literal,
 )
-from autofoundry.providers.base import CancellationToken
-from autofoundry.security import redact_text
+from kerno.providers.base import CancellationToken
+from kerno.security import redact_text
 
 _DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 _DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"

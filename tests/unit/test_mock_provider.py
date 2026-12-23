@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from autofoundry.errors import ProviderError
-from autofoundry.models import AgentResult, AgentRole, ProviderRequest, ResultStatus, WorkflowState
-from autofoundry.providers import MockProvider, ProviderAdapter
+from kerno.errors import ProviderError
+from kerno.models import AgentResult, AgentRole, ProviderRequest, ResultStatus, WorkflowState
+from kerno.providers import MockProvider, ProviderAdapter
 
 pytestmark = pytest.mark.unit
 

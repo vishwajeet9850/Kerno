@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 from pydantic import SecretStr
 
-from autofoundry.errors import (
+from kerno.errors import (
     ProviderAuthenticationError,
     ProviderCancelledError,
     ProviderConnectionError,
@@ -22,14 +22,14 @@ from autofoundry.errors import (
     ProviderResponseError,
     ProviderTimeoutError,
 )
-from autofoundry.models import (
+from kerno.models import (
     AgentResult,
     AgentRole,
     ProviderRequest,
     ResultStatus,
     WorkflowState,
 )
-from autofoundry.providers import (
+from kerno.providers import (
     CancellableProviderAdapter,
     CancellationToken,
     OpenAIHttpRequest,
@@ -38,7 +38,7 @@ from autofoundry.providers import (
     ProviderAdapter,
     ProviderDiagnostics,
 )
-from autofoundry.providers._http import default_https_transport
+from kerno.providers._http import default_https_transport
 
 pytestmark = pytest.mark.unit
 

@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from pydantic import SecretStr
 
-from autofoundry import (
+from kerno import (
     AgentResult,
     AgentRole,
     AnthropicProvider,
@@ -28,8 +28,8 @@ from autofoundry import (
     SQLiteTaskEventStore,
     WorkflowState,
 )
-from autofoundry.cli import main as cli_main
-from autofoundry.providers.anthropic import AnthropicHttpRequest, AnthropicHttpResponse
+from kerno.cli import main as cli_main
+from kerno.providers.anthropic import AnthropicHttpRequest, AnthropicHttpResponse
 
 pytestmark = pytest.mark.integration
 
@@ -465,7 +465,7 @@ def test_cli_develop_failed_status_exits_nonzero_and_keeps_implementing(
             )
         ],
     )
-    monkeypatch.setattr("autofoundry.cli.MockProvider", lambda: fake_provider)
+    monkeypatch.setattr("kerno.cli.MockProvider", lambda: fake_provider)
 
     rc = cli_main(
         ["--db", str(db_path), "--json", "task", "develop", "dev-fail", "--provider", "mock"]

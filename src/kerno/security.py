@@ -153,8 +153,8 @@ class RedactingLogFilter(logging.Filter):
 
 
 def configure_logging(level: str = "INFO") -> logging.Logger:
-    """Configure the ``autofoundry`` logger with secret redaction attached."""
-    logger = logging.getLogger("autofoundry")
+    """Configure the ``kerno`` logger with secret redaction attached."""
+    logger = logging.getLogger("kerno")
     logger.setLevel(getattr(logging, level.upper(), logging.INFO))
     if not any(isinstance(flt, RedactingLogFilter) for flt in logger.filters):
         logger.addFilter(RedactingLogFilter())

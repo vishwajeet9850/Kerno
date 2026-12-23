@@ -9,15 +9,15 @@ from pathlib import Path
 
 import pytest
 
-from autofoundry.errors import (
+from kerno.errors import (
     ConcurrentModificationError,
     PersistenceError,
     RetryLimitExceededError,
     TaskAlreadyExistsError,
     TaskNotFoundError,
 )
-from autofoundry.models import EventType, TaskEvent, TaskRecord, WorkflowState, utc_now
-from autofoundry.storage import SQLiteTaskEventStore
+from kerno.models import EventType, TaskEvent, TaskRecord, WorkflowState, utc_now
+from kerno.storage import SQLiteTaskEventStore
 
 pytestmark = pytest.mark.unit
 

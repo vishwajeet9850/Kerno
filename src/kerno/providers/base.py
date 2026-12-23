@@ -1,4 +1,4 @@
-"""Vendor-neutral AI provider abstraction for AUTOFOUNDRY."""
+"""Vendor-neutral AI provider abstraction for KERNO."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from autofoundry.models import ProviderConnectivityReport, ProviderRequest, ProviderResponse
+from kerno.models import ProviderConnectivityReport, ProviderRequest, ProviderResponse
 
 
 class CancellationToken:

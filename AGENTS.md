@@ -1,12 +1,12 @@
-# AUTOFOUNDRY — Agent Engineering Guidelines
+# KERNO — Agent Engineering Guidelines
 
-This repository hosts **AUTOFOUNDRY**, an open-source autonomous AI software engineering platform built with strict determinism, evidence-based verification, and security boundaries.
+This repository hosts **KERNO**, an open-source autonomous AI software engineering platform built with strict determinism, evidence-based verification, and security boundaries.
 
 ## Mandatory Rules for AI & Human Contributors
 
 1. **Evidence Over Claims:** Never report tests, linters, or features as working without running them after your final edit and inspecting observed output.
 2. **Respect Architecture Boundaries:**
-   - Core orchestration, workflow state transitions, and provider protocols live in `src/autofoundry/`.
+   - Core orchestration, workflow state transitions, and provider protocols live in `src/kerno/`.
    - Never couple `models`, `state_machine`, `storage`, or `orchestrator` to OpenAI, Google, Anthropic, or third-party LLM SDKs.
    - Maintain inward-only dependencies: `cli` -> `orchestrator` -> `state_machine` / `models` / `storage.base` / `providers.base`.
 3. **Security & Compliance Non-Negotiables:**

@@ -1,4 +1,4 @@
-# AUTOFOUNDRY — Engineering Quality Standards
+# KERNO — Engineering Quality Standards
 
 ---
 
@@ -38,7 +38,7 @@ Every PR or milestone handoff must execute and report actual output from:
 1. `ruff check .`
 2. `ruff format --check .`
 3. `pytest` (all unit & integration tests passing with zero skipped regressions)
-4. Foundation smoke verification (`python scripts/verify_foundation.py` or `autofoundry` CLI verification)
+4. Foundation smoke verification (`python scripts/verify_foundation.py` or `kerno` CLI verification)
 5. `git status` and `git diff` review to confirm zero unintended files, secrets, or dead code.
 
 ---

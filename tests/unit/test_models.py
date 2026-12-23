@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from autofoundry.config import Settings
-from autofoundry.models import (
+from kerno.config import Settings
+from kerno.models import (
     AgentResult,
     AgentRole,
     ResultStatus,
@@ -75,11 +75,11 @@ def test_agent_result_confidence_and_token_usage() -> None:
 
 def test_settings_from_env_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     custom_db = tmp_path / "custom.db"
-    monkeypatch.setenv("AUTOFOUNDRY_ENV", "test")
-    monkeypatch.setenv("AUTOFOUNDRY_DB_PATH", str(custom_db))
-    monkeypatch.setenv("AUTOFOUNDRY_MAX_RETRIES", "5")
-    monkeypatch.setenv("AUTOFOUNDRY_LOG_LEVEL", "debug")
-    monkeypatch.setenv("AUTOFOUNDRY_DEFAULT_PROVIDER", "mock")
+    monkeypatch.setenv("KERNO_ENV", "test")
+    monkeypatch.setenv("KERNO_DB_PATH", str(custom_db))
+    monkeypatch.setenv("KERNO_MAX_RETRIES", "5")
+    monkeypatch.setenv("KERNO_LOG_LEVEL", "debug")
+    monkeypatch.setenv("KERNO_DEFAULT_PROVIDER", "mock")
 
     settings = Settings.from_env()
     assert settings.env == "test"

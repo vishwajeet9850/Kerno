@@ -56,6 +56,9 @@ coverage.xml
 *.db-wal
 *.sqlite
 *.sqlite3
+.kerno/
+kerno_data/
+# Legacy pre-rename local state (kept ignored until manually removed)
 .autofoundry/
 autofoundry_data/
 
