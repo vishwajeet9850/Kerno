@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -11,7 +12,13 @@ from typing import Any
 
 import pytest
 
-from autofoundry import GitWorktreeManager, WorkspaceError, validate_task_id
+from autofoundry import (
+    MAX_PATCH_BYTES,
+    GitWorktreeManager,
+    PatchCheckResult,
+    WorkspaceError,
+    validate_task_id,
+)
 from autofoundry.cli import main as cli_main
 
 pytestmark = pytest.mark.integration
@@ -391,3 +398,346 @@ def test_workspace_refuses_create_when_metadata_already_exists(tmp_path: Path) -
     assert meta_path.read_text(encoding="utf-8") == original
     assert not (repo / ".autofoundry" / "worktrees" / "task-meta").exists()
     assert _git(repo, "branch", "--list", "af/task-meta") == ""
+
+
+def _snapshot_tree(root: Path) -> dict[str, bytes]:
+    snapshot: dict[str, bytes] = {}
+    for p in sorted(root.rglob("*")):
+        rel = p.relative_to(root)
+        if ".git" in rel.parts or ".autofoundry" in rel.parts:
+            continue
+        if p.is_file():
+            snapshot[rel.as_posix()] = p.read_bytes()
+    return snapshot
+
+
+def test_workspace_apply_check_valid_patch_is_read_only(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, base_sha = _init_repo(tmp_path / "apply_ok_repo")
+    mgr = GitWorktreeManager(repo)
+    info = mgr.create("patch-ok")
+    wt_path = Path(info.worktree_path)
+
+    main_before = _snapshot_tree(repo)
+    wt_before = _snapshot_tree(wt_path)
+    wt_branch_before = _git(wt_path, "rev-parse", "--abbrev-ref", "HEAD")
+
+    patch_text = (
+        "diff --git a/README.md b/README.md\n"
+        "--- a/README.md\n"
+        "+++ b/README.md\n"
+        "@@ -1 +1,2 @@\n"
+        " hello kerno\n"
+        "+checked only\n"
+        "diff --git a/added.txt b/added.txt\n"
+        "new file mode 100644\n"
+        "index 0000000..9daeafb\n"
+        "--- /dev/null\n"
+        "+++ b/added.txt\n"
+        "@@ -0,0 +1 @@\n"
+        "+test\n"
+    )
+    patch_bytes = patch_text.encode("utf-8")
+    patch_file = tmp_path / "valid.patch"
+    patch_file.write_bytes(patch_bytes)
+
+    rc = cli_main(
+        [
+            "--json",
+            "workspace",
+            "apply-check",
+            "patch-ok",
+            "--patch",
+            str(patch_file),
+            "--repo",
+            str(repo),
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    result = PatchCheckResult.model_validate(payload)
+    assert result.valid is True
+    assert result.applied is False
+    assert result.branch == "af/patch-ok"
+    assert result.patch_bytes == len(patch_bytes)
+    assert result.patch_sha256 == hashlib.sha256(patch_bytes).hexdigest()
+    assert result.max_patch_bytes == MAX_PATCH_BYTES
+    assert result.details is None
+
+    # Worktree files, branch, HEAD, and main checkout must remain untouched.
+    assert _snapshot_tree(wt_path) == wt_before
+    assert not (wt_path / "added.txt").exists()
+    assert _git(wt_path, "status", "--porcelain=v1", "--untracked-files=all") == ""
+    assert _git(wt_path, "rev-parse", "HEAD") == base_sha
+    assert _git(wt_path, "rev-parse", "--abbrev-ref", "HEAD") == wt_branch_before
+    assert _snapshot_tree(repo) == main_before
+    assert _git(repo, "status", "--porcelain=v1", "--untracked-files=all") == ""
+    assert _git(repo, "rev-parse", "HEAD") == base_sha
+
+
+@pytest.mark.parametrize(
+    ("name", "patch_bytes"),
+    [
+        (
+            "conflicting",
+            (
+                b"diff --git a/README.md b/README.md\n"
+                b"--- a/README.md\n"
+                b"+++ b/README.md\n"
+                b"@@ -1 +1 @@\n"
+                b"-does not match\n"
+                b"+replacement\n"
+            ),
+        ),
+        ("malformed", b"not a valid git patch at all\n"),
+        ("empty", b"   \n\t\n"),
+        (
+            "traversal",
+            (
+                b"diff --git a/../escape.txt b/../escape.txt\n"
+                b"new file mode 100644\n"
+                b"index 0000000..9daeafb\n"
+                b"--- /dev/null\n"
+                b"+++ b/../escape.txt\n"
+                b"@@ -0,0 +1 @@\n"
+                b"+nope\n"
+            ),
+        ),
+        (
+            "dotgit",
+            (
+                b"diff --git a/.git/config b/.git/config\n"
+                b"--- a/.git/config\n"
+                b"+++ b/.git/config\n"
+                b"@@ -1 +1,2 @@\n"
+                b" [core]\n"
+                b"+\tbad = true\n"
+            ),
+        ),
+        ("non_utf8", b"diff --git a/README.md b/README.md\n\xff\xfe\xfd\n"),
+    ],
+)
+def test_workspace_apply_check_invalid_patches_leave_repo_unchanged(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    patch_bytes: bytes,
+) -> None:
+    repo, base_sha = _init_repo(tmp_path / f"apply_bad_{name}")
+    mgr = GitWorktreeManager(repo)
+    info = mgr.create("patch-bad")
+    wt_path = Path(info.worktree_path)
+
+    main_before = _snapshot_tree(repo)
+    wt_before = _snapshot_tree(wt_path)
+
+    patch_file = tmp_path / f"{name}.patch"
+    patch_file.write_bytes(patch_bytes)
+
+    rc = cli_main(
+        [
+            "--json",
+            "workspace",
+            "apply-check",
+            "patch-bad",
+            "--patch",
+            str(patch_file),
+            "--repo",
+            str(repo),
+        ]
+    )
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    result = PatchCheckResult.model_validate(payload)
+    assert result.valid is False
+    assert result.applied is False
+    assert result.patch_bytes == len(patch_bytes)
+    assert result.patch_sha256 == hashlib.sha256(patch_bytes).hexdigest()
+
+    assert _snapshot_tree(wt_path) == wt_before
+    assert not (wt_path.parent / "escape.txt").exists()
+    assert _git(wt_path, "status", "--porcelain=v1", "--untracked-files=all") == ""
+    assert _git(wt_path, "rev-parse", "HEAD") == base_sha
+    assert _git(wt_path, "rev-parse", "--abbrev-ref", "HEAD") == "af/patch-bad"
+    assert _snapshot_tree(repo) == main_before
+    assert _git(repo, "status", "--porcelain=v1", "--untracked-files=all") == ""
+    assert _git(repo, "rev-parse", "HEAD") == base_sha
+
+
+def test_workspace_apply_check_requires_existing_registered_clean_worktree(tmp_path: Path) -> None:
+    repo, _ = _init_repo(tmp_path / "apply_pre_repo")
+    mgr = GitWorktreeManager(repo)
+    patch_file = tmp_path / "ok.patch"
+    patch_file.write_text(
+        "diff --git a/README.md b/README.md\n"
+        "--- a/README.md\n"
+        "+++ b/README.md\n"
+        "@@ -1 +1,2 @@\n"
+        " hello kerno\n"
+        "+x\n",
+        encoding="utf-8",
+    )
+
+    # Missing worktree
+    with pytest.raises(WorkspaceError, match="does not exist"):
+        mgr.apply_check("missing-wt", patch_file)
+
+    # Unregistered directory at managed path
+    unreg = repo / ".autofoundry" / "worktrees" / "unreg-wt"
+    unreg.mkdir(parents=True)
+    with pytest.raises(WorkspaceError, match="does not exist"):
+        mgr.apply_check("unreg-wt", patch_file)
+
+    # Dirty worktree (modified tracked file, then untracked file)
+    info = mgr.create("dirty-wt")
+    wt_path = Path(info.worktree_path)
+    (wt_path / "README.md").write_text("dirty\n", encoding="utf-8")
+    with pytest.raises(WorkspaceError, match="not clean"):
+        mgr.apply_check("dirty-wt", patch_file)
+
+    (wt_path / "README.md").write_text("hello kerno\n", encoding="utf-8")
+    (wt_path / "scratch.txt").write_text("untracked\n", encoding="utf-8")
+    with pytest.raises(WorkspaceError, match="not clean"):
+        mgr.apply_check("dirty-wt", patch_file)
+
+
+def test_workspace_apply_check_rejects_symlink_non_file_and_oversized_patches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _ = _init_repo(tmp_path / "apply_guard_repo")
+    mgr = GitWorktreeManager(repo)
+    mgr.create("guard-wt")
+
+    # Missing patch file
+    with pytest.raises(WorkspaceError, match="could not be accessed"):
+        mgr.apply_check("guard-wt", tmp_path / "does_not_exist.patch")
+
+    # Directory passed as patch
+    patch_dir = tmp_path / "not_a_file"
+    patch_dir.mkdir()
+    with pytest.raises(WorkspaceError, match="not a regular file"):
+        mgr.apply_check("guard-wt", patch_dir)
+
+    # Empty patch path string
+    with pytest.raises(WorkspaceError, match="non-empty"):
+        mgr.apply_check("guard-wt", "")
+
+    # Symlinked patch path (real symlink when permitted, else simulated)
+    target = tmp_path / "real.patch"
+    target.write_text("dummy\n", encoding="utf-8")
+    link = tmp_path / "link.patch"
+    real_symlink_created = False
+    try:
+        os.symlink(target, link)
+        real_symlink_created = True
+    except (OSError, NotImplementedError):
+        pass
+
+    if real_symlink_created:
+        with pytest.raises(WorkspaceError, match="symlink"):
+            mgr.apply_check("guard-wt", link)
+    else:
+        orig_is_symlink = Path.is_symlink
+
+        def fake_is_symlink(self: Path) -> bool:
+            if self == target:
+                return True
+            return orig_is_symlink(self)
+
+        monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
+        with pytest.raises(WorkspaceError, match="symlink"):
+            mgr.apply_check("guard-wt", target)
+        monkeypatch.setattr(Path, "is_symlink", orig_is_symlink)
+
+    # Size limit boundary check (custom small limit)
+    exact_patch = tmp_path / "exact.patch"
+    exact_data = (
+        b"diff --git a/README.md b/README.md\n"
+        b"--- a/README.md\n"
+        b"+++ b/README.md\n"
+        b"@@ -1 +1,2 @@\n"
+        b" hello kerno\n"
+        b"+ok\n"
+    )
+    exact_patch.write_bytes(exact_data)
+    ok_res = mgr.apply_check("guard-wt", exact_patch, max_patch_bytes=len(exact_data))
+    assert ok_res.valid is True
+    assert ok_res.applied is False
+
+    with pytest.raises(WorkspaceError, match="exceeds maximum size"):
+        mgr.apply_check("guard-wt", exact_patch, max_patch_bytes=len(exact_data) - 1)
+
+    # Default MAX_PATCH_BYTES boundary check
+    oversized = tmp_path / "oversized.patch"
+    oversized.write_bytes(b"a" * (MAX_PATCH_BYTES + 1))
+    with pytest.raises(WorkspaceError, match=str(MAX_PATCH_BYTES)):
+        mgr.apply_check("guard-wt", oversized)
+
+
+def test_workspace_apply_check_uses_stdin_shell_false_and_no_unsafe_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _ = _init_repo(tmp_path / "apply_spy_repo")
+    mgr = GitWorktreeManager(repo)
+    mgr.create("spy-patch")
+
+    patch_bytes = (
+        b"diff --git a/README.md b/README.md\n"
+        b"--- a/README.md\n"
+        b"+++ b/README.md\n"
+        b"@@ -1 +1,2 @@\n"
+        b" hello kerno\n"
+        b"+spy\n"
+    )
+    patch_file = tmp_path / "spy.patch"
+    patch_file.write_bytes(patch_bytes)
+
+    apply_calls: list[tuple[list[str], bool, bytes | None]] = []
+    real_run = subprocess.run
+
+    def spy_run(cmd: Any, *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        cmd_list = list(cmd)
+        if len(cmd_list) >= 2 and cmd_list[1] == "apply":
+            apply_calls.append((cmd_list, bool(kwargs.get("shell", False)), kwargs.get("input")))
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr("autofoundry.workspace.subprocess.run", spy_run)
+    res = mgr.apply_check("spy-patch", patch_file)
+    assert res.valid is True
+    assert res.applied is False
+
+    assert len(apply_calls) == 1
+    cmd, used_shell, stdin_data = apply_calls[0]
+    assert used_shell is False
+    assert cmd[1:] == ["apply", "--check", "-"]
+    assert "--unsafe-paths" not in cmd
+    assert str(patch_file) not in cmd
+    assert stdin_data == patch_bytes
+
+
+def test_workspace_apply_check_redacts_secret_in_git_error_details(tmp_path: Path) -> None:
+    repo, _ = _init_repo(tmp_path / "apply_redact_repo")
+    mgr = GitWorktreeManager(repo)
+    mgr.create("redact-wt")
+
+    placeholder = "sk-" + "proj-TestPlaceholderValue9876543210"
+    patch_file = tmp_path / "secret.patch"
+    patch_file.write_text(
+        f"diff --git a/{placeholder}.txt b/{placeholder}.txt\n"
+        f"--- a/{placeholder}.txt\n"
+        f"+++ b/{placeholder}.txt\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n",
+        encoding="utf-8",
+    )
+
+    res = mgr.apply_check("redact-wt", patch_file)
+    assert res.valid is False
+    assert res.applied is False
+    assert res.details is not None
+    assert placeholder not in res.details

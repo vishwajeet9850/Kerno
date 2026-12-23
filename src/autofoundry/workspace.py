@@ -1,20 +1,24 @@
-"""Isolated per-task Git worktree manager (Milestone 2, Slice 1).
+"""Isolated per-task Git worktree manager (Milestone 2, Slices 1-2).
 
-Creates, inspects, and safely removes dedicated Git worktrees under
-``<repo>/.autofoundry/worktrees/<task_id>`` on branch ``af/<task_id>``.
+Creates, inspects, safely removes, and runs read-only ``git apply --check``
+against dedicated Git worktrees under ``<repo>/.autofoundry/worktrees/<task_id>``
+on branch ``af/<task_id>``.
 
 Scope boundaries:
 - Uses explicit ``git`` subprocess argument lists with ``shell=False``.
 - Never executes commands, flags, or paths supplied by an LLM.
-- Never applies patches, runs dry-runs, merges, pushes, or force-removes.
+- Never applies patches, passes ``--unsafe-paths``, runs tests, merges, pushes, or force-removes.
 - Never deletes branches that existed before creation or touches the main worktree.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import shutil
+import stat
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
@@ -41,6 +45,9 @@ _WORKTREES_SUBDIR = "worktrees"
 _META_SUBDIR = "worktree-meta"
 _BRANCH_PREFIX = "af/"
 _GIT_TIMEOUT_SECONDS = 30.0
+# Maximum patch size accepted by ``workspace apply-check`` (1 MiB).
+MAX_PATCH_BYTES = 1_048_576
+_READ_CHUNK_BYTES = 65_536
 
 
 class WorkspaceInfo(BaseModel):
@@ -62,6 +69,107 @@ class WorkspaceInfo(BaseModel):
     removed: bool = False
     branch_deleted: bool | None = None
     note: str | None = None
+
+
+class PatchCheckResult(BaseModel):
+    """Structured result of a read-only ``git apply --check`` operation."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    task_id: str = Field(min_length=1)
+    repo_root: str = Field(min_length=1)
+    worktree_path: str = Field(min_length=1)
+    branch: str = Field(min_length=1)
+    patch_path: str = Field(min_length=1)
+    patch_bytes: int = Field(ge=0)
+    patch_sha256: str = Field(min_length=64, max_length=64)
+    max_patch_bytes: int = Field(gt=0)
+    valid: bool
+    applied: bool = False
+    message: str = Field(min_length=1)
+    details: str | None = None
+
+
+def _read_patch_bytes(
+    patch_path: Path | str, *, max_bytes: int = MAX_PATCH_BYTES
+) -> tuple[Path, bytes]:
+    """Safely read a regular, non-symlink patch file up to ``max_bytes`` bytes."""
+    if max_bytes <= 0:
+        raise WorkspaceError("max_patch_bytes must be a positive integer.")
+    if isinstance(patch_path, str):
+        if not patch_path:
+            raise WorkspaceError("Patch path must be a non-empty path.")
+        raw_path = Path(patch_path)
+    else:
+        raw_path = patch_path
+        if not str(raw_path):
+            raise WorkspaceError("Patch path must be a non-empty path.")
+
+    if raw_path.is_symlink():
+        raise WorkspaceError(f"Refusing symlinked patch path: '{redact_text(str(raw_path))}'.")
+
+    try:
+        lstat_info = os.lstat(raw_path)
+    except OSError as exc:
+        raise WorkspaceError(
+            f"Patch path could not be accessed '{redact_text(str(raw_path))}': "
+            f"{redact_text(str(exc))}"
+        ) from exc
+
+    if stat.S_ISLNK(lstat_info.st_mode):
+        raise WorkspaceError(f"Refusing symlinked patch path: '{redact_text(str(raw_path))}'.")
+    if not stat.S_ISREG(lstat_info.st_mode):
+        raise WorkspaceError(f"Patch path is not a regular file: '{redact_text(str(raw_path))}'.")
+    if lstat_info.st_size > max_bytes:
+        raise WorkspaceError(
+            f"Patch file exceeds maximum size of {max_bytes} bytes "
+            f"(got {lstat_info.st_size} bytes)."
+        )
+
+    flags = os.O_RDONLY
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+
+    try:
+        fd = os.open(raw_path, flags)
+    except OSError as exc:
+        raise WorkspaceError(
+            f"Failed to open patch file '{redact_text(str(raw_path))}': {redact_text(str(exc))}"
+        ) from exc
+
+    try:
+        fstat_info = os.fstat(fd)
+        if not stat.S_ISREG(fstat_info.st_mode):
+            raise WorkspaceError(
+                f"Patch path is not a regular file: '{redact_text(str(raw_path))}'."
+            )
+        if not os.path.samestat(lstat_info, fstat_info):
+            raise WorkspaceError(
+                f"Patch file changed while opening: '{redact_text(str(raw_path))}'."
+            )
+        if fstat_info.st_size > max_bytes:
+            raise WorkspaceError(
+                f"Patch file exceeds maximum size of {max_bytes} bytes "
+                f"(got {fstat_info.st_size} bytes)."
+            )
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            remaining = (max_bytes + 1) - total
+            chunk = os.read(fd, min(_READ_CHUNK_BYTES, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise WorkspaceError(f"Patch file exceeds maximum size of {max_bytes} bytes.")
+    finally:
+        os.close(fd)
+
+    return raw_path.resolve(strict=False), b"".join(chunks)
 
 
 def validate_task_id(task_id: str) -> str:
@@ -156,6 +264,30 @@ class GitWorktreeManager:
                 f"Git command failed (exit {proc.returncode}): {detail or 'unknown error'}"
             )
         return proc
+
+    def _run_git_bytes(
+        self,
+        args: list[str],
+        *,
+        cwd: Path,
+        input_bytes: bytes,
+    ) -> subprocess.CompletedProcess[bytes]:
+        try:
+            return subprocess.run(  # noqa: S603
+                [self._git_exe, *args],
+                cwd=str(cwd),
+                input=input_bytes,
+                shell=False,
+                capture_output=True,
+                timeout=self._git_timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise WorkspaceError(
+                f"Git command timed out after {self._git_timeout_seconds}s: git {args[0]}"
+            ) from exc
+        except OSError as exc:
+            raise WorkspaceError(f"Failed to execute git: {redact_text(str(exc))}") from exc
 
     def _resolve_repo_root(self) -> tuple[Path, Path]:
         """Return ``(repo_root, main_worktree_root)`` after validating the repository."""
@@ -493,4 +625,98 @@ class GitWorktreeManager:
             removed=True,
             branch_deleted=branch_deleted,
             note=note,
+        )
+
+    def apply_check(
+        self,
+        task_id: str,
+        patch_path: Path | str,
+        *,
+        max_patch_bytes: int = MAX_PATCH_BYTES,
+    ) -> PatchCheckResult:
+        """Validate a local patch file with read-only ``git apply --check``."""
+        safe_id = validate_task_id(task_id)
+        repo_root, main_wt = self._resolve_repo_root()
+        worktrees_root, worktree_path, _meta_root, _meta_path = self._managed_paths(
+            repo_root, safe_id
+        )
+        resolved_wt = _assert_within_root(worktrees_root, worktree_path, label="worktree path")
+        if resolved_wt == main_wt:
+            raise WorkspaceError(
+                "Refusing to check patches against the repository's main worktree."
+            )
+
+        registered_paths = self._list_worktree_paths(repo_root)
+        if not worktree_path.exists() or resolved_wt not in registered_paths:
+            raise WorkspaceError(
+                f"Registered task worktree does not exist for task '{safe_id}': '{resolved_wt}'."
+            )
+
+        dirty_lines = self._status_lines(resolved_wt)
+        if dirty_lines:
+            raise WorkspaceError(
+                f"Worktree '{resolved_wt}' is not clean; refusing patch apply-check."
+            )
+
+        current_branch = self._run_git(
+            ["rev-parse", "--abbrev-ref", "HEAD"], cwd=resolved_wt
+        ).stdout.strip()
+
+        resolved_patch, patch_data = _read_patch_bytes(patch_path, max_bytes=max_patch_bytes)
+        patch_sha256 = hashlib.sha256(patch_data).hexdigest()
+
+        if not patch_data.strip():
+            return PatchCheckResult(
+                task_id=safe_id,
+                repo_root=str(repo_root),
+                worktree_path=str(resolved_wt),
+                branch=current_branch,
+                patch_path=str(resolved_patch),
+                patch_bytes=len(patch_data),
+                patch_sha256=patch_sha256,
+                max_patch_bytes=max_patch_bytes,
+                valid=False,
+                applied=False,
+                message="Patch is empty; no valid diff found (read-only; nothing was applied).",
+                details=None,
+            )
+
+        proc = self._run_git_bytes(
+            ["apply", "--check", "-"],
+            cwd=resolved_wt,
+            input_bytes=patch_data,
+        )
+        if proc.returncode == 0:
+            return PatchCheckResult(
+                task_id=safe_id,
+                repo_root=str(repo_root),
+                worktree_path=str(resolved_wt),
+                branch=current_branch,
+                patch_path=str(resolved_patch),
+                patch_bytes=len(patch_data),
+                patch_sha256=patch_sha256,
+                max_patch_bytes=max_patch_bytes,
+                valid=True,
+                applied=False,
+                message="Patch passed git apply --check (read-only; nothing was applied).",
+                details=None,
+            )
+
+        raw_detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
+        detail = (
+            redact_text(raw_detail) or f"git apply --check exited with status {proc.returncode}"
+        )
+        return PatchCheckResult(
+            task_id=safe_id,
+            repo_root=str(repo_root),
+            worktree_path=str(resolved_wt),
+            branch=current_branch,
+            patch_path=str(resolved_patch),
+            patch_bytes=len(patch_data),
+            patch_sha256=patch_sha256,
+            max_patch_bytes=max_patch_bytes,
+            valid=False,
+            applied=False,
+            message="Patch failed git apply --check (read-only; nothing was applied).",
+            details=detail,
         )

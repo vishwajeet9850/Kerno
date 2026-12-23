@@ -245,6 +245,23 @@ def _build_parser() -> argparse.ArgumentParser:
             default=Path.cwd(),
             help="Target repository root (defaults to current working directory).",
         )
+    apply_check_p = ws_sub.add_parser(
+        "apply-check",
+        help="Validate a patch against a clean managed worktree (read-only git apply --check).",
+    )
+    apply_check_p.add_argument("task_id", help="Validated task identifier.")
+    apply_check_p.add_argument(
+        "--patch",
+        type=Path,
+        required=True,
+        help="Path to a regular local patch file (read as data; never applied).",
+    )
+    apply_check_p.add_argument(
+        "--repo",
+        type=Path,
+        default=Path.cwd(),
+        help="Target repository root (defaults to current working directory).",
+    )
 
     return parser
 
@@ -563,6 +580,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 info = manager.status(args.task_id)
             elif ws_cmd == "remove":
                 info = manager.remove(args.task_id)
+            elif ws_cmd == "apply-check":
+                result = manager.apply_check(args.task_id, args.patch)
+                _emit(result.model_dump(mode="json"), as_json=args.json_output)
+                return 0 if result.valid else 1
             else:
                 raise ValueError(f"Unsupported workspace command: {ws_cmd}")
             _emit(info.model_dump(mode="json"), as_json=args.json_output)

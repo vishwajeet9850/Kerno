@@ -54,12 +54,19 @@ from autofoundry.providers import (
 from autofoundry.security import RedactingLogFilter, configure_logging, redact_text, redact_value
 from autofoundry.state_machine import ALLOWED_TRANSITIONS, TERMINAL_STATES, WorkflowStateMachine
 from autofoundry.storage import SQLiteTaskEventStore, TaskEventStore
-from autofoundry.workspace import GitWorktreeManager, WorkspaceInfo, validate_task_id
+from autofoundry.workspace import (
+    MAX_PATCH_BYTES,
+    GitWorktreeManager,
+    PatchCheckResult,
+    WorkspaceInfo,
+    validate_task_id,
+)
 
 __version__ = "0.1.0"
 
 __all__ = [
     "ALLOWED_TRANSITIONS",
+    "MAX_PATCH_BYTES",
     "TERMINAL_STATES",
     "AgentResult",
     "AgentRole",
@@ -80,6 +87,7 @@ __all__ = [
     "MockProvider",
     "OpenAIProvider",
     "Orchestrator",
+    "PatchCheckResult",
     "PersistenceError",
     "ProviderAdapter",
     "ProviderAuthenticationError",
