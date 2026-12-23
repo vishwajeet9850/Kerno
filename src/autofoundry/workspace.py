@@ -1,19 +1,20 @@
-"""Isolated per-task Git worktree manager (Milestone 2, Slices 1-2).
+"""Isolated per-task Git worktree manager (Milestone 2, Slices 1-3).
 
-Creates, inspects, safely removes, and runs read-only ``git apply --check``
-against dedicated Git worktrees under ``<repo>/.autofoundry/worktrees/<task_id>``
-on branch ``af/<task_id>``.
+Creates, inspects, safely removes, runs read-only ``git apply --check``, and
+explicitly applies SHA-256-verified patches inside dedicated Git worktrees under
+``<repo>/.autofoundry/worktrees/<task_id>`` on branch ``af/<task_id>``.
 
 Scope boundaries:
 - Uses explicit ``git`` subprocess argument lists with ``shell=False``.
 - Never executes commands, flags, or paths supplied by an LLM.
-- Never applies patches, passes ``--unsafe-paths``, runs tests, merges, pushes, or force-removes.
+- Never passes ``--unsafe-paths``, runs tests from patches, merges, pushes, or force-removes.
 - Never deletes branches that existed before creation or touches the main worktree.
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -30,6 +31,7 @@ from autofoundry.errors import WorkspaceError
 from autofoundry.security import redact_text
 
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _RESERVED_NAMES = frozenset(
     {
         "con",
@@ -88,6 +90,34 @@ class PatchCheckResult(BaseModel):
     applied: bool = False
     message: str = Field(min_length=1)
     details: str | None = None
+
+
+class PatchApplyResult(BaseModel):
+    """Structured result of an explicit ``git apply`` inside a managed task worktree."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    task_id: str = Field(min_length=1)
+    repo_root: str = Field(min_length=1)
+    worktree_path: str = Field(min_length=1)
+    branch: str = Field(min_length=1)
+    patch_path: str = Field(min_length=1)
+    patch_bytes: int = Field(ge=0)
+    patch_sha256: str = Field(min_length=64, max_length=64)
+    expected_sha256: str = Field(min_length=64, max_length=64)
+    max_patch_bytes: int = Field(gt=0)
+    checked: bool
+    applied: bool
+    status_lines: list[str] = Field(default_factory=list)
+    message: str = Field(min_length=1)
+    details: str | None = None
+
+
+def _validate_sha256_digest(digest: str) -> str:
+    """Validate and normalize a 64-character hexadecimal SHA-256 digest."""
+    if not isinstance(digest, str) or not _SHA256_HEX_RE.match(digest):
+        raise WorkspaceError("Expected SHA-256 digest must be exactly 64 hexadecimal characters.")
+    return digest.lower()
 
 
 def _read_patch_bytes(
@@ -627,14 +657,10 @@ class GitWorktreeManager:
             note=note,
         )
 
-    def apply_check(
-        self,
-        task_id: str,
-        patch_path: Path | str,
-        *,
-        max_patch_bytes: int = MAX_PATCH_BYTES,
-    ) -> PatchCheckResult:
-        """Validate a local patch file with read-only ``git apply --check``."""
+    def _require_clean_registered_worktree(
+        self, task_id: str, *, operation: str
+    ) -> tuple[str, Path, Path, str]:
+        """Validate and return ``(safe_id, repo_root, resolved_wt, current_branch)``."""
         safe_id = validate_task_id(task_id)
         repo_root, main_wt = self._resolve_repo_root()
         worktrees_root, worktree_path, _meta_root, _meta_path = self._managed_paths(
@@ -643,7 +669,7 @@ class GitWorktreeManager:
         resolved_wt = _assert_within_root(worktrees_root, worktree_path, label="worktree path")
         if resolved_wt == main_wt:
             raise WorkspaceError(
-                "Refusing to check patches against the repository's main worktree."
+                f"Refusing to run {operation} against the repository's main worktree."
             )
 
         registered_paths = self._list_worktree_paths(repo_root)
@@ -654,13 +680,24 @@ class GitWorktreeManager:
 
         dirty_lines = self._status_lines(resolved_wt)
         if dirty_lines:
-            raise WorkspaceError(
-                f"Worktree '{resolved_wt}' is not clean; refusing patch apply-check."
-            )
+            raise WorkspaceError(f"Worktree '{resolved_wt}' is not clean; refusing {operation}.")
 
         current_branch = self._run_git(
             ["rev-parse", "--abbrev-ref", "HEAD"], cwd=resolved_wt
         ).stdout.strip()
+        return safe_id, repo_root, resolved_wt, current_branch
+
+    def apply_check(
+        self,
+        task_id: str,
+        patch_path: Path | str,
+        *,
+        max_patch_bytes: int = MAX_PATCH_BYTES,
+    ) -> PatchCheckResult:
+        """Validate a local patch file with read-only ``git apply --check``."""
+        safe_id, repo_root, resolved_wt, current_branch = self._require_clean_registered_worktree(
+            task_id, operation="patch apply-check"
+        )
 
         resolved_patch, patch_data = _read_patch_bytes(patch_path, max_bytes=max_patch_bytes)
         patch_sha256 = hashlib.sha256(patch_data).hexdigest()
@@ -719,4 +756,124 @@ class GitWorktreeManager:
             applied=False,
             message="Patch failed git apply --check (read-only; nothing was applied).",
             details=detail,
+        )
+
+    def apply(
+        self,
+        task_id: str,
+        patch_path: Path | str,
+        *,
+        expected_sha256: str,
+        max_patch_bytes: int = MAX_PATCH_BYTES,
+    ) -> PatchApplyResult:
+        """Apply a SHA-256-verified patch strictly inside a clean managed task worktree."""
+        normalized_expected = _validate_sha256_digest(expected_sha256)
+        safe_id, repo_root, resolved_wt, current_branch = self._require_clean_registered_worktree(
+            task_id, operation="patch apply"
+        )
+
+        resolved_patch, patch_data = _read_patch_bytes(patch_path, max_bytes=max_patch_bytes)
+        actual_sha256 = hashlib.sha256(patch_data).hexdigest()
+        if not hmac.compare_digest(actual_sha256, normalized_expected):
+            raise WorkspaceError(
+                f"Patch SHA-256 mismatch: expected '{normalized_expected}', "
+                f"got '{actual_sha256}'; refusing to apply."
+            )
+
+        if not patch_data.strip():
+            return PatchApplyResult(
+                task_id=safe_id,
+                repo_root=str(repo_root),
+                worktree_path=str(resolved_wt),
+                branch=current_branch,
+                patch_path=str(resolved_patch),
+                patch_bytes=len(patch_data),
+                patch_sha256=actual_sha256,
+                expected_sha256=normalized_expected,
+                max_patch_bytes=max_patch_bytes,
+                checked=False,
+                applied=False,
+                status_lines=[],
+                message="Patch is empty; no valid diff found (nothing was applied).",
+                details=None,
+            )
+
+        # Re-verify the exact in-memory patch bytes immediately before applying.
+        check_proc = self._run_git_bytes(
+            ["apply", "--check", "-"],
+            cwd=resolved_wt,
+            input_bytes=patch_data,
+        )
+        if check_proc.returncode != 0:
+            raw_detail = (
+                (check_proc.stderr or check_proc.stdout).decode("utf-8", errors="replace").strip()
+            )
+            detail = (
+                redact_text(raw_detail)
+                or f"git apply --check exited with status {check_proc.returncode}"
+            )
+            return PatchApplyResult(
+                task_id=safe_id,
+                repo_root=str(repo_root),
+                worktree_path=str(resolved_wt),
+                branch=current_branch,
+                patch_path=str(resolved_patch),
+                patch_bytes=len(patch_data),
+                patch_sha256=actual_sha256,
+                expected_sha256=normalized_expected,
+                max_patch_bytes=max_patch_bytes,
+                checked=False,
+                applied=False,
+                status_lines=[],
+                message="Patch failed git apply --check; nothing was applied.",
+                details=detail,
+            )
+
+        apply_proc = self._run_git_bytes(
+            ["apply", "-"],
+            cwd=resolved_wt,
+            input_bytes=patch_data,
+        )
+        status_lines = self._status_lines(resolved_wt)
+        if apply_proc.returncode != 0:
+            raw_detail = (
+                (apply_proc.stderr or apply_proc.stdout).decode("utf-8", errors="replace").strip()
+            )
+            detail = (
+                redact_text(raw_detail) or f"git apply exited with status {apply_proc.returncode}"
+            )
+            return PatchApplyResult(
+                task_id=safe_id,
+                repo_root=str(repo_root),
+                worktree_path=str(resolved_wt),
+                branch=current_branch,
+                patch_path=str(resolved_patch),
+                patch_bytes=len(patch_data),
+                patch_sha256=actual_sha256,
+                expected_sha256=normalized_expected,
+                max_patch_bytes=max_patch_bytes,
+                checked=True,
+                applied=False,
+                status_lines=status_lines,
+                message="Patch failed git apply.",
+                details=detail,
+            )
+
+        return PatchApplyResult(
+            task_id=safe_id,
+            repo_root=str(repo_root),
+            worktree_path=str(resolved_wt),
+            branch=current_branch,
+            patch_path=str(resolved_patch),
+            patch_bytes=len(patch_data),
+            patch_sha256=actual_sha256,
+            expected_sha256=normalized_expected,
+            max_patch_bytes=max_patch_bytes,
+            checked=True,
+            applied=True,
+            status_lines=status_lines,
+            message=(
+                "Patch applied to the isolated task worktree (not committed, merged, or pushed)."
+            ),
+            details=None,
         )

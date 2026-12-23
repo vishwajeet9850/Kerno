@@ -262,6 +262,28 @@ def _build_parser() -> argparse.ArgumentParser:
         default=Path.cwd(),
         help="Target repository root (defaults to current working directory).",
     )
+    apply_p = ws_sub.add_parser(
+        "apply",
+        help="Explicitly apply a SHA-256-verified patch to a clean managed worktree.",
+    )
+    apply_p.add_argument("task_id", help="Validated task identifier.")
+    apply_p.add_argument(
+        "--patch",
+        type=Path,
+        required=True,
+        help="Path to a regular local patch file (read as data).",
+    )
+    apply_p.add_argument(
+        "--expected-sha256",
+        required=True,
+        help="Expected 64-character hex SHA-256 digest of the patch bytes.",
+    )
+    apply_p.add_argument(
+        "--repo",
+        type=Path,
+        default=Path.cwd(),
+        help="Target repository root (defaults to current working directory).",
+    )
 
     return parser
 
@@ -584,6 +606,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 result = manager.apply_check(args.task_id, args.patch)
                 _emit(result.model_dump(mode="json"), as_json=args.json_output)
                 return 0 if result.valid else 1
+            elif ws_cmd == "apply":
+                apply_result = manager.apply(
+                    args.task_id,
+                    args.patch,
+                    expected_sha256=args.expected_sha256,
+                )
+                _emit(apply_result.model_dump(mode="json"), as_json=args.json_output)
+                return 0 if apply_result.applied else 1
             else:
                 raise ValueError(f"Unsupported workspace command: {ws_cmd}")
             _emit(info.model_dump(mode="json"), as_json=args.json_output)

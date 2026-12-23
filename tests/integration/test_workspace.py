@@ -15,6 +15,7 @@ import pytest
 from autofoundry import (
     MAX_PATCH_BYTES,
     GitWorktreeManager,
+    PatchApplyResult,
     PatchCheckResult,
     WorkspaceError,
     validate_task_id,
@@ -738,6 +739,376 @@ def test_workspace_apply_check_redacts_secret_in_git_error_details(tmp_path: Pat
 
     res = mgr.apply_check("redact-wt", patch_file)
     assert res.valid is False
+    assert res.applied is False
+    assert res.details is not None
+    assert placeholder not in res.details
+
+
+def test_workspace_apply_valid_patch_changes_only_task_worktree(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, base_sha = _init_repo(tmp_path / "m2s3_ok_repo")
+    mgr = GitWorktreeManager(repo)
+    info = mgr.create("apply-ok")
+    wt_path = Path(info.worktree_path)
+
+    main_before = _snapshot_tree(repo)
+    patch_bytes = (
+        b"diff --git a/README.md b/README.md\n"
+        b"--- a/README.md\n"
+        b"+++ b/README.md\n"
+        b"@@ -1 +1,2 @@\n"
+        b" hello kerno\n"
+        b"+applied line\n"
+        b"diff --git a/added.txt b/added.txt\n"
+        b"new file mode 100644\n"
+        b"index 0000000..9daeafb\n"
+        b"--- /dev/null\n"
+        b"+++ b/added.txt\n"
+        b"@@ -0,0 +1 @@\n"
+        b"+test\n"
+    )
+    digest = hashlib.sha256(patch_bytes).hexdigest()
+    patch_file = tmp_path / "apply.patch"
+    patch_file.write_bytes(patch_bytes)
+
+    rc = cli_main(
+        [
+            "--json",
+            "workspace",
+            "apply",
+            "apply-ok",
+            "--patch",
+            str(patch_file),
+            "--expected-sha256",
+            digest.upper(),
+            "--repo",
+            str(repo),
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    result = PatchApplyResult.model_validate(payload)
+    assert result.checked is True
+    assert result.applied is True
+    assert result.patch_sha256 == digest
+    assert result.expected_sha256 == digest
+    assert result.patch_bytes == len(patch_bytes)
+    assert result.max_patch_bytes == MAX_PATCH_BYTES
+    assert result.branch == "af/apply-ok"
+    assert result.status_lines
+    assert result.details is None
+
+    # Only the task worktree changed, and nothing was committed.
+    assert (wt_path / "README.md").read_text(encoding="utf-8") == "hello kerno\napplied line\n"
+    assert (wt_path / "added.txt").read_text(encoding="utf-8") == "test\n"
+    assert _git(wt_path, "rev-parse", "HEAD") == base_sha
+    assert _git(wt_path, "rev-parse", "--abbrev-ref", "HEAD") == "af/apply-ok"
+
+    # Main checkout remains completely untouched.
+    assert _snapshot_tree(repo) == main_before
+    assert not (repo / "added.txt").exists()
+    assert _git(repo, "status", "--porcelain=v1", "--untracked-files=all") == ""
+    assert _git(repo, "rev-parse", "HEAD") == base_sha
+    assert _git(repo, "rev-parse", "--abbrev-ref", "HEAD") == "main"
+
+
+@pytest.mark.parametrize("bad_digest", ["0" * 64, "abc123", "z" * 64, ""])
+def test_workspace_apply_rejects_wrong_or_malformed_sha256_without_changes(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    bad_digest: str,
+) -> None:
+    repo, base_sha = _init_repo(tmp_path / "m2s3_digest_repo")
+    mgr = GitWorktreeManager(repo)
+    info = mgr.create("digest-wt")
+    wt_path = Path(info.worktree_path)
+    main_before = _snapshot_tree(repo)
+    wt_before = _snapshot_tree(wt_path)
+
+    patch_file = tmp_path / "digest.patch"
+    patch_file.write_bytes(
+        b"diff --git a/README.md b/README.md\n"
+        b"--- a/README.md\n"
+        b"+++ b/README.md\n"
+        b"@@ -1 +1,2 @@\n"
+        b" hello kerno\n"
+        b"+should not apply\n"
+    )
+
+    rc = cli_main(
+        [
+            "workspace",
+            "apply",
+            "digest-wt",
+            "--patch",
+            str(patch_file),
+            "--expected-sha256",
+            bad_digest,
+            "--repo",
+            str(repo),
+        ]
+    )
+    assert rc == 1
+    assert "Error:" in capsys.readouterr().err
+    assert _snapshot_tree(wt_path) == wt_before
+    assert _git(wt_path, "status", "--porcelain=v1", "--untracked-files=all") == ""
+    assert _git(wt_path, "rev-parse", "HEAD") == base_sha
+    assert _snapshot_tree(repo) == main_before
+    assert _git(repo, "status", "--porcelain=v1", "--untracked-files=all") == ""
+
+
+@pytest.mark.parametrize(
+    ("name", "patch_bytes"),
+    [
+        (
+            "conflicting",
+            (
+                b"diff --git a/README.md b/README.md\n"
+                b"--- a/README.md\n"
+                b"+++ b/README.md\n"
+                b"@@ -1 +1 @@\n"
+                b"-does not match\n"
+                b"+replacement\n"
+            ),
+        ),
+        ("malformed", b"not a valid git patch at all\n"),
+        ("empty", b"   \n\t\n"),
+        (
+            "traversal",
+            (
+                b"diff --git a/../escape.txt b/../escape.txt\n"
+                b"new file mode 100644\n"
+                b"index 0000000..9daeafb\n"
+                b"--- /dev/null\n"
+                b"+++ b/../escape.txt\n"
+                b"@@ -0,0 +1 @@\n"
+                b"+nope\n"
+            ),
+        ),
+        (
+            "dotgit",
+            (
+                b"diff --git a/.git/config b/.git/config\n"
+                b"--- a/.git/config\n"
+                b"+++ b/.git/config\n"
+                b"@@ -1 +1,2 @@\n"
+                b" [core]\n"
+                b"+\tbad = true\n"
+            ),
+        ),
+        (
+            "abs_posix",
+            (
+                b"diff --git a//tmp/escape_abs.txt b//tmp/escape_abs.txt\n"
+                b"new file mode 100644\n"
+                b"index 0000000..9daeafb\n"
+                b"--- /dev/null\n"
+                b"+++ b//tmp/escape_abs.txt\n"
+                b"@@ -0,0 +1 @@\n"
+                b"+nope\n"
+            ),
+        ),
+        (
+            "abs_win",
+            (
+                b"diff --git a/C:/escape_win.txt b/C:/escape_win.txt\n"
+                b"new file mode 100644\n"
+                b"index 0000000..9daeafb\n"
+                b"--- /dev/null\n"
+                b"+++ b/C:/escape_win.txt\n"
+                b"@@ -0,0 +1 @@\n"
+                b"+nope\n"
+            ),
+        ),
+    ],
+)
+def test_workspace_apply_invalid_or_unsafe_patches_make_no_changes(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    patch_bytes: bytes,
+) -> None:
+    repo, base_sha = _init_repo(tmp_path / f"m2s3_bad_{name}")
+    mgr = GitWorktreeManager(repo)
+    info = mgr.create("bad-wt")
+    wt_path = Path(info.worktree_path)
+    main_before = _snapshot_tree(repo)
+    wt_before = _snapshot_tree(wt_path)
+
+    digest = hashlib.sha256(patch_bytes).hexdigest()
+    patch_file = tmp_path / f"{name}.patch"
+    patch_file.write_bytes(patch_bytes)
+
+    rc = cli_main(
+        [
+            "--json",
+            "workspace",
+            "apply",
+            "bad-wt",
+            "--patch",
+            str(patch_file),
+            "--expected-sha256",
+            digest,
+            "--repo",
+            str(repo),
+        ]
+    )
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    result = PatchApplyResult.model_validate(payload)
+    assert result.checked is False
+    assert result.applied is False
+    assert _snapshot_tree(wt_path) == wt_before
+    assert not (wt_path.parent / "escape.txt").exists()
+    assert _git(wt_path, "status", "--porcelain=v1", "--untracked-files=all") == ""
+    assert _git(wt_path, "rev-parse", "HEAD") == base_sha
+    assert _snapshot_tree(repo) == main_before
+    assert _git(repo, "status", "--porcelain=v1", "--untracked-files=all") == ""
+    assert _git(repo, "rev-parse", "HEAD") == base_sha
+
+
+def test_workspace_apply_requires_clean_registered_worktree_and_file_guards(
+    tmp_path: Path,
+) -> None:
+    repo, _ = _init_repo(tmp_path / "m2s3_guard_repo")
+    mgr = GitWorktreeManager(repo)
+    patch_bytes = (
+        b"diff --git a/README.md b/README.md\n"
+        b"--- a/README.md\n"
+        b"+++ b/README.md\n"
+        b"@@ -1 +1,2 @@\n"
+        b" hello kerno\n"
+        b"+guard\n"
+    )
+    digest = hashlib.sha256(patch_bytes).hexdigest()
+    patch_file = tmp_path / "guard.patch"
+    patch_file.write_bytes(patch_bytes)
+
+    # Missing worktree
+    with pytest.raises(WorkspaceError, match="does not exist"):
+        mgr.apply("missing-wt", patch_file, expected_sha256=digest)
+
+    # Unregistered directory at managed path
+    unreg = repo / ".autofoundry" / "worktrees" / "unreg-wt"
+    unreg.mkdir(parents=True)
+    with pytest.raises(WorkspaceError, match="does not exist"):
+        mgr.apply("unreg-wt", patch_file, expected_sha256=digest)
+
+    # Dirty worktree (modified tracked file)
+    info = mgr.create("dirty-apply-wt")
+    wt_path = Path(info.worktree_path)
+    (wt_path / "README.md").write_text("dirty\n", encoding="utf-8")
+    with pytest.raises(WorkspaceError, match="not clean"):
+        mgr.apply("dirty-apply-wt", patch_file, expected_sha256=digest)
+    assert (wt_path / "README.md").read_text(encoding="utf-8") == "dirty\n"
+
+    # Dirty worktree (untracked file)
+    (wt_path / "README.md").write_text("hello kerno\n", encoding="utf-8")
+    (wt_path / "extra.txt").write_text("untracked\n", encoding="utf-8")
+    with pytest.raises(WorkspaceError, match="not clean"):
+        mgr.apply("dirty-apply-wt", patch_file, expected_sha256=digest)
+    (wt_path / "extra.txt").unlink()
+
+    # Oversized patch rejected even when expected digest matches
+    oversized = tmp_path / "oversized.patch"
+    big_data = b"a" * (MAX_PATCH_BYTES + 1)
+    oversized.write_bytes(big_data)
+    big_digest = hashlib.sha256(big_data).hexdigest()
+    with pytest.raises(WorkspaceError, match=str(MAX_PATCH_BYTES)):
+        mgr.apply("dirty-apply-wt", oversized, expected_sha256=big_digest)
+    assert _git(wt_path, "status", "--porcelain=v1", "--untracked-files=all") == ""
+
+    # Directory passed as patch
+    patch_dir = tmp_path / "patch_dir"
+    patch_dir.mkdir()
+    with pytest.raises(WorkspaceError, match="not a regular file"):
+        mgr.apply("dirty-apply-wt", patch_dir, expected_sha256=digest)
+
+
+def test_workspace_apply_reruns_check_and_applies_exact_verified_bytes_over_stdin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _ = _init_repo(tmp_path / "m2s3_spy_repo")
+    mgr = GitWorktreeManager(repo)
+    info = mgr.create("spy-apply")
+    wt_path = Path(info.worktree_path)
+
+    patch_bytes = (
+        b"diff --git a/README.md b/README.md\n"
+        b"--- a/README.md\n"
+        b"+++ b/README.md\n"
+        b"@@ -1 +1,2 @@\n"
+        b" hello kerno\n"
+        b"+verified bytes\n"
+    )
+    digest = hashlib.sha256(patch_bytes).hexdigest()
+    patch_file = tmp_path / "spy_apply.patch"
+    patch_file.write_bytes(patch_bytes)
+
+    apply_calls: list[tuple[list[str], bool, bytes | None]] = []
+    real_run = subprocess.run
+
+    def spy_run(cmd: Any, *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        cmd_list = list(cmd)
+        if len(cmd_list) >= 2 and cmd_list[1] == "apply":
+            apply_calls.append((cmd_list, bool(kwargs.get("shell", False)), kwargs.get("input")))
+            # Tamper with the patch file on disk between --check and apply to prove
+            # only the exact in-memory verified bytes are sent to git apply.
+            if "--check" in cmd_list:
+                patch_file.write_bytes(
+                    b"diff --git a/README.md b/README.md\n"
+                    b"--- a/README.md\n"
+                    b"+++ b/README.md\n"
+                    b"@@ -1 +1,2 @@\n"
+                    b" hello kerno\n"
+                    b"+tampered bytes\n"
+                )
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr("autofoundry.workspace.subprocess.run", spy_run)
+    res = mgr.apply("spy-apply", patch_file, expected_sha256=digest)
+    assert res.checked is True
+    assert res.applied is True
+
+    assert len(apply_calls) == 2
+    check_cmd, check_shell, check_stdin = apply_calls[0]
+    apply_cmd, apply_shell, apply_stdin = apply_calls[1]
+    assert check_shell is False
+    assert apply_shell is False
+    assert check_cmd[1:] == ["apply", "--check", "-"]
+    assert apply_cmd[1:] == ["apply", "-"]
+    assert "--unsafe-paths" not in check_cmd
+    assert "--unsafe-paths" not in apply_cmd
+    assert str(patch_file) not in check_cmd
+    assert str(patch_file) not in apply_cmd
+    assert check_stdin == patch_bytes
+    assert apply_stdin == patch_bytes
+    assert (wt_path / "README.md").read_text(encoding="utf-8") == "hello kerno\nverified bytes\n"
+
+
+def test_workspace_apply_redacts_secret_in_error_details(tmp_path: Path) -> None:
+    repo, _ = _init_repo(tmp_path / "m2s3_redact_repo")
+    mgr = GitWorktreeManager(repo)
+    mgr.create("redact-apply")
+
+    placeholder = "sk-" + "proj-TestPlaceholderValue9876543210"
+    patch_bytes = (
+        f"diff --git a/{placeholder}.txt b/{placeholder}.txt\n"
+        f"--- a/{placeholder}.txt\n"
+        f"+++ b/{placeholder}.txt\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+    ).encode()
+    digest = hashlib.sha256(patch_bytes).hexdigest()
+    patch_file = tmp_path / "secret_apply.patch"
+    patch_file.write_bytes(patch_bytes)
+
+    res = mgr.apply("redact-apply", patch_file, expected_sha256=digest)
+    assert res.checked is False
     assert res.applied is False
     assert res.details is not None
     assert placeholder not in res.details

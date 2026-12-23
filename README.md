@@ -14,7 +14,7 @@ The repository is actively building that foundation. It currently includes the d
 - Supports an offline `MockProvider` and official Gemini, OpenAI, and Anthropic REST adapters using API-key header authentication behind a shared abortable HTTPS transport.
 - Validates provider responses and blocks redirects that could send API keys to another origin.
 - Supports cancellable TCP/TLS setup and in-flight HTTP requests, with cancellation recorded through the orchestration workflow.
-- Provides a CLI for task management, provider checks, single-step planning with human approval, single-step proposal-only Developer and Reviewer requests, and the offline mock workflow.
+- Provides a CLI for task management, provider checks, single-step planning with human approval, single-step proposal-only Developer and Reviewer requests, the offline mock workflow, and isolated Git worktree/patch operations (`create`, `status`, `apply-check`, `apply`, `remove`).
 
 ## Project status
 
@@ -83,6 +83,29 @@ This step has no shell, filesystem, repository, or tool access. It persists and 
 This step has no shell, filesystem, repository, or tool access. It does not run tests or claim code was applied or verified, and it keeps the task in `REVIEWING` without auto-advancing state.
 
 You can also run the full offline mock lifecycle on a task with `task run-mock <task_id>` or list tasks with `task list`. Passing a live provider (`gemini`, `openai`, or `anthropic`) to `--provider` requires that provider's configured official API credentials. See [provider integration guidance](docs/PROVIDER_INTEGRATIONS.md) before enabling live connectivity.
+
+### Isolated worktree and patch workflow
+
+When the target repository has a clean working tree and ignores `.autofoundry/` in `.gitignore`, you can manage a dedicated task worktree under `.autofoundry/worktrees/<task_id>` on branch `af/<task_id>`:
+
+```powershell
+# 1. Create an isolated worktree (refuses dirty repos or unignored .autofoundry/ paths)
+.\.venv\Scripts\autofoundry.exe workspace create <task_id> --repo .
+
+# 2. Inspect worktree status (read-only)
+.\.venv\Scripts\autofoundry.exe workspace status <task_id> --repo .
+
+# 3. Validate a local patch without applying it (returns patch_sha256)
+.\.venv\Scripts\autofoundry.exe workspace apply-check <task_id> --patch path/to/change.patch --repo .
+
+# 4. Explicitly apply the exact SHA-256-verified patch inside the task worktree
+.\.venv\Scripts\autofoundry.exe workspace apply <task_id> --patch path/to/change.patch --expected-sha256 <sha256> --repo .
+
+# 5. Safely remove a clean managed worktree (never force-removes or deletes ignored files)
+.\.venv\Scripts\autofoundry.exe workspace remove <task_id> --repo .
+```
+
+`workspace apply-check` and `workspace apply` read the patch file as data (rejecting symlinks, non-regular files, and patches larger than `1_048_576` bytes), pipe bytes over `stdin` with `shell=False`, never pass `--unsafe-paths`, and never run tests, commit, merge, or push. `workspace apply` requires a clean worktree, a matching 64-character hex SHA-256 digest, and a passing `git apply --check` immediately before applying.
 
 ## Verification
 

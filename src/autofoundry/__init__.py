@@ -57,6 +57,7 @@ from autofoundry.storage import SQLiteTaskEventStore, TaskEventStore
 from autofoundry.workspace import (
     MAX_PATCH_BYTES,
     GitWorktreeManager,
+    PatchApplyResult,
     PatchCheckResult,
     WorkspaceInfo,
     validate_task_id,
@@ -87,6 +88,7 @@ __all__ = [
     "MockProvider",
     "OpenAIProvider",
     "Orchestrator",
+    "PatchApplyResult",
     "PatchCheckResult",
     "PersistenceError",
     "ProviderAdapter",
