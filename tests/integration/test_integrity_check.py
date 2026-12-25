@@ -20,6 +20,9 @@ from kerno import (
     TaskEvent,
     TaskNotFoundError,
     TaskRecord,
+    VerificationCheck,
+    VerificationCheckEvidence,
+    VerificationResultPayload,
     WorkflowState,
 )
 from kerno.cli import main as cli_main
@@ -434,3 +437,188 @@ def test_cli_integrity_missing_db_does_not_create_file(
     assert rc == 1
     assert "does not exist" in capsys.readouterr().err
     assert not missing_db.exists()
+
+
+def _valid_verification_payload() -> VerificationResultPayload:
+    return VerificationResultPayload(
+        verification_id="ver-int-1",
+        image="kerno-test-runner:local",
+        user="65534:65534",
+        worktree_branch="kerno/ver-ok",
+        head_commit="abc123",
+        passed=True,
+        timed_out=False,
+        total_duration_seconds=0.4,
+        checks=[
+            VerificationCheckEvidence(
+                check=VerificationCheck.PYTEST,
+                command=["python", "-m", "pytest", "-p", "no:cacheprovider"],
+                status="passed",
+                exit_code=0,
+                passed=True,
+                timed_out=False,
+                duration_seconds=0.4,
+                stdout_excerpt="1 passed\n",
+                stderr_excerpt="",
+                message="Passed.",
+            )
+        ],
+        summary="1/1 verification checks passed.",
+    )
+
+
+def test_integrity_check_accepts_healthy_verification_event_and_flags_corruption(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "int_verify.db"
+    store = SQLiteTaskEventStore(db_path)
+    store.initialize()
+    try:
+        orch = Orchestrator(store)
+        orch.create_task("Healthy verify", "Record verification event", task_id="ver-ok")
+        orch.transition_task("ver-ok", WorkflowState.PLANNING)
+        orch.transition_task("ver-ok", WorkflowState.IMPLEMENTING)
+        orch.transition_task("ver-ok", WorkflowState.REVIEWING)
+        orch.transition_task("ver-ok", WorkflowState.VERIFYING)
+        task = orch.get_task("ver-ok")
+        orch.record_verification_result(
+            "ver-ok",
+            _valid_verification_payload(),
+            expected_state=task.state,
+            expected_retry_count=task.retry_count,
+        )
+
+        report = orch.check_task_integrity("ver-ok")
+        assert report.healthy is True
+        assert report.issues == []
+        store_report = orch.check_store_integrity()
+        assert store_report.healthy is True
+        assert store_report.checked_tasks == 1
+    finally:
+        store.close()
+
+    # StaticStore checks for corrupted payload, wrong actor, and non-VERIFYING states.
+    t0 = utc_now()
+    t1 = t0 + timedelta(seconds=1)
+    t2 = t0 + timedelta(seconds=2)
+
+    class StaticStore:
+        def __init__(self, task_rec: TaskRecord, events: list[TaskEvent]) -> None:
+            self._task = task_rec
+            self._events = events
+
+        def get_task(self, task_id: str) -> TaskRecord | None:
+            return self._task if task_id == self._task.task_id else None
+
+        def list_tasks(self, state: WorkflowState | None = None) -> list[TaskRecord]:
+            return [self._task]
+
+        def get_events(self, task_id: str) -> list[TaskEvent]:
+            return list(self._events)
+
+    base_task = TaskRecord(
+        task_id="t-vbad",
+        title="Bad verify",
+        description="Corrupted verification event",
+        state=WorkflowState.VERIFYING,
+        created_at=t0,
+        updated_at=t2,
+    )
+    prefix = [
+        TaskEvent(
+            sequence_id=1,
+            event_id="v1",
+            task_id="t-vbad",
+            event_type=EventType.TASK_CREATED,
+            from_state=None,
+            to_state=WorkflowState.PENDING,
+            actor="human",
+            created_at=t0,
+        ),
+        TaskEvent(
+            sequence_id=2,
+            event_id="v2",
+            task_id="t-vbad",
+            event_type=EventType.STATE_TRANSITIONED,
+            from_state=WorkflowState.PENDING,
+            to_state=WorkflowState.PLANNING,
+            actor="orchestrator",
+            created_at=t0,
+        ),
+        TaskEvent(
+            sequence_id=3,
+            event_id="v3",
+            task_id="t-vbad",
+            event_type=EventType.STATE_TRANSITIONED,
+            from_state=WorkflowState.PLANNING,
+            to_state=WorkflowState.IMPLEMENTING,
+            actor="orchestrator",
+            created_at=t0,
+        ),
+        TaskEvent(
+            sequence_id=4,
+            event_id="v4",
+            task_id="t-vbad",
+            event_type=EventType.STATE_TRANSITIONED,
+            from_state=WorkflowState.IMPLEMENTING,
+            to_state=WorkflowState.REVIEWING,
+            actor="orchestrator",
+            created_at=t1,
+        ),
+        TaskEvent(
+            sequence_id=5,
+            event_id="v5",
+            task_id="t-vbad",
+            event_type=EventType.STATE_TRANSITIONED,
+            from_state=WorkflowState.REVIEWING,
+            to_state=WorkflowState.VERIFYING,
+            actor="orchestrator",
+            created_at=t1,
+        ),
+    ]
+    valid_dict = _valid_verification_payload().model_dump(mode="json")
+
+    bad_cases = [
+        # 1. Corrupted payload
+        TaskEvent(
+            sequence_id=6,
+            event_id="v-bad-payload",
+            task_id="t-vbad",
+            event_type=EventType.VERIFICATION_RECORDED,
+            from_state=WorkflowState.VERIFYING,
+            to_state=WorkflowState.VERIFYING,
+            actor="verifier:docker",
+            payload={"passed": True, "checks": []},
+            created_at=t2,
+        ),
+        # 2. Wrong actor
+        TaskEvent(
+            sequence_id=6,
+            event_id="v-bad-actor",
+            task_id="t-vbad",
+            event_type=EventType.VERIFICATION_RECORDED,
+            from_state=WorkflowState.VERIFYING,
+            to_state=WorkflowState.VERIFYING,
+            actor="developer",
+            payload=valid_dict,
+            created_at=t2,
+        ),
+        # 3. Non-VERIFYING from_state/to_state
+        TaskEvent(
+            sequence_id=6,
+            event_id="v-bad-state",
+            task_id="t-vbad",
+            event_type=EventType.VERIFICATION_RECORDED,
+            from_state=WorkflowState.IMPLEMENTING,
+            to_state=WorkflowState.IMPLEMENTING,
+            actor="verifier:docker",
+            payload=valid_dict,
+            created_at=t2,
+        ),
+    ]
+    for bad_evt in bad_cases:
+        rep = Orchestrator(StaticStore(base_task, [*prefix, bad_evt])).check_task_integrity(  # type: ignore[arg-type]
+            "t-vbad"
+        )
+        assert rep.healthy is False
+        assert any(i.code == "verification_payload_invalid" for i in rep.issues)

@@ -119,7 +119,9 @@
 - [x] Implement the standalone workspace manager for clean-checkout checks, per-task Git worktrees (`kerno/<task_id>`), base-commit checkpoints, status, and safe removal (M2 Slices 1-3; local metadata is not yet correlated with `task_events`).
 - [x] Add read-only patch validation and explicit, SHA-256-verified patch application inside a clean task worktree (M2 Slices 2-3; no agent command execution).
 - [x] Implement Docker container sandbox (`kerno workspace verify`, M2 Slice 4: non-root numeric `UID:GID` defaulting to `65534:65534`, `--entrypoint=python`, resource caps, `--network=none`, read-only rootfs with bounded writable `/tmp`, read-only task worktree mount only, zero host API keys, bounded redacted output, and required `.github/workflows/docker-verify.yml` real-Docker smoke test).
-- [ ] Implement deterministic `VerificationEngine` executing project tests, Ruff/linters, type checks, and security scans (`bandit`, `gitleaks`), emitting immutable `VerificationResult` events (and optional cryptographic event hash-chaining for tamper-evident local provenance per `AUD-012`).
+- [ ] Implement deterministic `VerificationEngine` (M2 Slice 5) running fixed allowlisted `pytest`, `Ruff check`, and `Ruff format --check` checks inside the hardened non-root Docker sandbox (`kerno workspace verify --check/--fail-fast` and `kerno task verify`), persisting immutable `VERIFICATION_RECORDED` events (CAS-checked against `VERIFYING`, schema stays v1, no auto-transitions, no arbitrary commands).
+- [ ] Deferred security & static-analysis checks: type checks (`mypy`/`pyright`), `Bandit`, and `Gitleaks` (not yet implemented).
+- [ ] Optional cryptographic event hash-chaining for tamper-evident local provenance (`AUD-012`, deferred).
 - [ ] Implement human approval workflow (`AWAITING_APPROVAL` CLI/API approve & reject commands) guarding merges, pushes, and destructive operations.
 - [ ] Implement stagnation / oscillation detection in the orchestrator.
 

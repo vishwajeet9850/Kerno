@@ -39,11 +39,13 @@ from kerno.models import (
     TaskIntegrityReport,
     TaskRecord,
     TokenUsage,
+    VerificationResultPayload,
     WorkflowState,
     format_validation_error,
     utc_now,
     validate_agent_result_limits,
     validate_provider_request_limits,
+    validate_verification_payload_limits,
 )
 from kerno.providers.base import (
     CancellableProviderAdapter,
@@ -83,6 +85,8 @@ _APPROVAL_TARGETS: frozenset[WorkflowState] = frozenset(
         WorkflowState.PLANNING,
     }
 )
+
+VERIFICATION_ACTOR = "verifier:docker"
 
 
 class Orchestrator:
@@ -479,6 +483,63 @@ class Orchestrator:
                 event.from_state is None and event.to_state is None
             ):
                 continue
+            if event.event_type == EventType.VERIFICATION_RECORDED:
+                if (
+                    event.from_state != WorkflowState.VERIFYING
+                    or event.to_state != WorkflowState.VERIFYING
+                ):
+                    issues.append(
+                        IntegrityIssue(
+                            code="verification_payload_invalid",
+                            field="state",
+                            message=(
+                                "verification.recorded event must have from_state=VERIFYING "
+                                "and to_state=VERIFYING."
+                            ),
+                            expected=(
+                                f"{WorkflowState.VERIFYING.value} -> "
+                                f"{WorkflowState.VERIFYING.value}"
+                            ),
+                            actual=(
+                                f"{event.from_state.value if event.from_state else None} -> "
+                                f"{event.to_state.value if event.to_state else None}"
+                            ),
+                            event_id=event.event_id,
+                            sequence_id=event.sequence_id,
+                        )
+                    )
+                if event.actor != VERIFICATION_ACTOR:
+                    issues.append(
+                        IntegrityIssue(
+                            code="verification_payload_invalid",
+                            field="actor",
+                            message=(
+                                f"verification.recorded event actor must be '{VERIFICATION_ACTOR}'."
+                            ),
+                            expected=VERIFICATION_ACTOR,
+                            actual=event.actor,
+                            event_id=event.event_id,
+                            sequence_id=event.sequence_id,
+                        )
+                    )
+                try:
+                    parsed_verification = VerificationResultPayload.model_validate(event.payload)
+                    validate_verification_payload_limits(parsed_verification)
+                except (ValidationError, ValueError) as exc:
+                    detail = (
+                        format_validation_error(exc)
+                        if isinstance(exc, ValidationError)
+                        else str(exc)
+                    )
+                    issues.append(
+                        IntegrityIssue(
+                            code="verification_payload_invalid",
+                            field="payload",
+                            message=f"verification.recorded payload failed validation: {detail}",
+                            event_id=event.event_id,
+                            sequence_id=event.sequence_id,
+                        )
+                    )
             if derived_state is not None and (
                 event.from_state != derived_state or event.to_state != derived_state
             ):
@@ -911,6 +972,62 @@ class Orchestrator:
             expected_retry_count=task.retry_count,
         )
         return self.get_task(task_id)
+
+    def record_verification_result(
+        self,
+        task_id: str,
+        payload: VerificationResultPayload,
+        *,
+        expected_state: WorkflowState,
+        expected_retry_count: int,
+    ) -> TaskEvent:
+        """Persist an immutable ``VERIFICATION_RECORDED`` event without transitioning state.
+
+        Enforces that ``expected_state`` is ``VERIFYING``, re-validates the payload and
+        byte limits, checks that the persisted task still matches
+        ``(expected_state, expected_retry_count)`` (raising ``ConcurrentModificationError``
+        on concurrent drift), and appends atomically via CAS without any unchained fallback.
+        """
+        if expected_state != WorkflowState.VERIFYING:
+            raise InvalidStateTransitionError(
+                expected_state.value,
+                expected_state.value,
+                "Verification results can only be recorded while task is in VERIFYING state.",
+            )
+
+        raw_payload = (
+            payload.model_dump(mode="json")
+            if isinstance(payload, VerificationResultPayload)
+            else payload
+        )
+        validated = VerificationResultPayload.model_validate(raw_payload)
+        validate_verification_payload_limits(validated)
+
+        task = self.get_task(task_id)
+        if task.state != expected_state or task.retry_count != expected_retry_count:
+            raise ConcurrentModificationError(
+                task_id,
+                expected_state=expected_state.value,
+                actual_state=task.state.value,
+                expected_retry_count=expected_retry_count,
+                actual_retry_count=task.retry_count,
+            )
+
+        event = TaskEvent(
+            event_id=self._new_event_id(),
+            task_id=task_id,
+            event_type=EventType.VERIFICATION_RECORDED,
+            from_state=WorkflowState.VERIFYING,
+            to_state=WorkflowState.VERIFYING,
+            actor=VERIFICATION_ACTOR,
+            payload=redact_value(validated.model_dump(mode="json")),
+            created_at=utc_now(),
+        )
+        return self._store.append_event_if_task_matches(
+            event,
+            expected_state=expected_state,
+            expected_retry_count=expected_retry_count,
+        )
 
     def execute_provider_step(
         self,

@@ -23,7 +23,7 @@ Dependencies point **inward only** toward domain models and abstract ports, foll
 To prevent premature packaging overhead during the Foundation Sprint while preserving clear future extraction seams (see [ADR-0002](./adr/0002-repository-layout-and-modular-monolith-start.md)):
 
 - **`src/kerno/` [Implemented in M0 / Hardened in M0.2]:** Cohesive Python package containing internal subpackages aligned with future split targets:
-  - `kerno.models` — Pydantic v2 domain schemas (`TaskRecord`, `WorkflowState`, `TaskEvent`, `AgentResult`, `ReviewFinding`, `TokenUsage`, `ProviderRequest`, `ProviderResponse`, `ProviderFailureMetadata`; `AgentMessage` is planned for M1).
+  - `kerno.models` — Pydantic v2 domain schemas (`TaskRecord`, `WorkflowState`, `TaskEvent`, `AgentResult`, `ReviewFinding`, `TokenUsage`, `ProviderRequest`, `ProviderResponse`, `ProviderFailureMetadata`, `VerificationCheck`, `VerificationCheckEvidence`, `VerificationResultPayload`; `AgentMessage` is planned for M1).
   - `kerno.state_machine` — Pure deterministic workflow transition table and validation guards.
   - `kerno.auth` — Approval authorization boundary (`ApprovalAuthorizer`, `AuthorizationResult`, and local-CLI `TrustedLocalUserAuthorizer`).
   - `kerno.security` — Secret-redaction filters (`redact_text`, `redact_value`, `RedactingLogFilter`) protecting logs, exceptions, and all persisted SQLite text/JSON fields.
@@ -31,6 +31,7 @@ To prevent premature packaging overhead during the Foundation Sprint while prese
   - `kerno.providers` — `ProviderAdapter` protocol and deterministic `MockProvider`.
   - `kerno.orchestrator` — `Orchestrator` service coordinating tasks, human approvals, transitions, events, and provider calls.
   - `kerno.config` — Environment-backed `Settings` with `SecretStr` credential slots and `ConfigError` validation.
+  - `kerno.verify` — Stateless Docker sandbox runner (`DockerVerifier`) executing fixed allowlisted checks (`pytest`, `ruff_check`, `ruff_format_check`) via `--entrypoint=python` without coupling `models` or `orchestrator` to Docker (`ADR-0012`, `ADR-0013`).
   - `kerno.cli` — CLI entry point (`kerno`).
 - **`packages/` & `apps/` [Target Extraction Boundaries for M1+]:** Documented monorepo targets (`orchestrator`, `providers`, `agent_runtime`, `verification`, `project_memory`, `apps/backend`, `apps/frontend`) into which modules graduate only when an independent deployment boundary or dependency isolation requirement justifies separate distribution artifacts.
 
@@ -85,7 +86,7 @@ stateDiagram-v2
   - *Retry-budget invariant (`max_retries >= retry_count`):* Reducing `max_retries` below the current `retry_count` via `update_task_and_append_events(...)` is rejected with `PersistenceError`, preserving `retry_count <= max_retries`.
   - *Immutable fields (`task_id`, `created_at`):* Never modified by any persistence operation; mismatches are rejected with `PersistenceError`.
   - *Shared last-modified audit timestamp (`updated_at`):* Updated by both `transition_task_and_append_events` and `update_task_and_append_events` whenever either operation commits a change.
-  - *Non-transition event appends:* Accepted non-transition agent results, `AGENT_RESULT_REJECTED`, and pre-dispatch `PROVIDER_REQUESTED` use `TaskEventStore.append_event_if_task_matches`, checking `(state, retry_count)` atomically without modifying the `tasks` row.
+  - *Non-transition event appends:* Accepted non-transition agent results, `AGENT_RESULT_REJECTED`, pre-dispatch `PROVIDER_REQUESTED`, and `VERIFICATION_RECORDED` (`from_state == to_state == VERIFYING`, `actor="verifier:docker"`, M2 Slice 5 in progress) use `TaskEventStore.append_event_if_task_matches`, checking `(state, retry_count)` atomically without modifying the `tasks` row.
 - **Mandatory Approval Pause & Authority Boundary:** Sensitive actions transition into `AWAITING_APPROVAL`, halting autonomous progression until `approve_task` or `reject_task` is authorized by the configured `ApprovalAuthorizer`. Local CLI defaults to `TrustedLocalUserAuthorizer` under a trusted-local-user assumption (unauthenticated operator label); remote/multi-user deployments must inject an authenticated `ApprovalAuthorizer`. AI-generated `AgentResult` submissions and non-human actors cannot exit `AWAITING_APPROVAL`.
 - **Stage-Role Locking & Pre-Acceptance Validation:** Active states enforce strict `PLANNING -> ARCHITECT`, `IMPLEMENTING -> DEVELOPER`, `REVIEWING -> REVIEWER`, and `VERIFYING -> VERIFIER` role alignment prior to provider invocation and on all `record_agent_result` submissions. Every non-null `recommended_next_state` is validated against role/status rules and `WorkflowStateMachine` legality *before* `AGENT_RESULT_RECORDED` is emitted, regardless of `apply_recommended_transition`. Invalid submissions emit `AGENT_RESULT_REJECTED` (and never contribute to `AGENT_RESULT_RECORDED` token accounting).
 
@@ -128,7 +129,7 @@ The orchestrator invokes models strictly through `ProviderAdapter`:
 1. **Product Architect (OpenAI / Codex adapter):** Receives sanitized goal -> outputs specification, task graph, and acceptance criteria.
 2. **Primary Developer (Google Gemini adapter):** Works inside an isolated Git worktree after a pre-task Git checkpoint -> emits patch/file edits and self-check evidence.
 3. **Independent Reviewer (Anthropic Claude adapter):** Receives git diff + specification (enforced different model family from Developer) -> outputs structured `ReviewFinding` list with severity and concrete line evidence.
-4. **Verification Engine (Deterministic Python runner):** Executes real tests, Ruff, static analysis, and security checks -> emits immutable `VerificationResult` with exit codes and log digests.
+4. **Verification Engine (Deterministic Python runner, M2 Slice 5 in progress):** Runs fixed allowlisted `pytest`, `ruff check`, and `ruff format --check` checks inside hardened non-root Docker containers (`kerno workspace verify --check/--fail-fast` and `kerno task verify`) and records immutable `VERIFICATION_RECORDED` events with bounded redacted excerpts (`ADR-0013`). Static analysis/security scanners (`mypy`/`pyright`, `Bandit`, `Gitleaks`) and cryptographic hash-chaining remain deferred.
 
 ### 5.3 Token Accounting, Budget Policy & Future Provider Extensions [M1+ Design]
 - **Observed Token Aggregation (M0.2):** `Orchestrator.get_task_token_usage(task_id)` sums `input_tokens` and `output_tokens` across recorded `AGENT_RESULT_RECORDED` events without hardcoding vendor pricing.

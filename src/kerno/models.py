@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 # Milestone 1-B payload-size limits (AUD-013), measured in UTF-8 bytes.
 MAX_REQUEST_PROMPT_BYTES = 65_536
@@ -27,6 +27,13 @@ MAX_FINDING_MESSAGE_BYTES = 2_048
 MAX_FINDING_EVIDENCE_BYTES = 4_096
 MAX_RESULT_FINDINGS_TOTAL_BYTES = 32_768
 MAX_RESULT_METADATA_BYTES = 8_192
+
+# Milestone 2 Slice 5 deterministic verification payload limits, in UTF-8 bytes.
+MAX_VERIFICATION_CHECKS_COUNT = 16
+MAX_VERIFICATION_OUTPUT_EXCERPT_BYTES = 4_096
+MAX_VERIFICATION_SUMMARY_BYTES = 2_048
+MAX_VERIFICATION_MESSAGE_BYTES = 1_024
+MAX_VERIFICATION_PAYLOAD_BYTES = 32_768
 
 
 def _utf8_byte_len(text: str) -> int:
@@ -279,9 +286,159 @@ class EventType(StrEnum):
     PROVIDER_FAILED = "provider.failed"
     AGENT_RESULT_RECORDED = "agent.result_recorded"
     AGENT_RESULT_REJECTED = "agent.result_rejected"
+    VERIFICATION_RECORDED = "verification.recorded"
     APPROVAL_GRANTED = "human.approval_granted"
     APPROVAL_REJECTED = "human.approval_rejected"
     TASK_FAILED = "task.failed"
+
+
+class VerificationCheck(StrEnum):
+    """Fixed allowlisted checks supported by the deterministic verification sandbox."""
+
+    PYTEST = "pytest"
+    RUFF_CHECK = "ruff_check"
+    RUFF_FORMAT_CHECK = "ruff_format_check"
+
+
+class VerificationCheckEvidence(BaseModel):
+    """Bounded, immutable evidence record for one allowlisted verification check."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    check: VerificationCheck
+    command: list[str] = Field(min_length=1)
+    status: Literal["passed", "failed", "timed_out", "skipped"]
+    exit_code: int | None
+    passed: bool
+    timed_out: bool
+    duration_seconds: float = Field(ge=0.0)
+    stdout_excerpt: str = ""
+    stderr_excerpt: str = ""
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    message: str = Field(min_length=1)
+
+    @field_validator("command")
+    @classmethod
+    def _validate_command_items(cls, value: list[str]) -> list[str]:
+        for idx, item in enumerate(value):
+            if not isinstance(item, str) or not item:
+                raise ValueError(f"command[{idx}] must be a non-empty string.")
+        return value
+
+    @field_validator("stdout_excerpt")
+    @classmethod
+    def _validate_stdout_excerpt_bytes(cls, value: str) -> str:
+        return _check_text_bytes(value, "stdout_excerpt", MAX_VERIFICATION_OUTPUT_EXCERPT_BYTES)
+
+    @field_validator("stderr_excerpt")
+    @classmethod
+    def _validate_stderr_excerpt_bytes(cls, value: str) -> str:
+        return _check_text_bytes(value, "stderr_excerpt", MAX_VERIFICATION_OUTPUT_EXCERPT_BYTES)
+
+    @field_validator("message")
+    @classmethod
+    def _validate_message_bytes(cls, value: str) -> str:
+        return _check_text_bytes(value, "message", MAX_VERIFICATION_MESSAGE_BYTES)
+
+    @model_validator(mode="after")
+    def _validate_status_consistency(self) -> VerificationCheckEvidence:
+        if self.status == "passed":
+            if not (self.passed is True and self.exit_code == 0 and self.timed_out is False):
+                raise ValueError(
+                    "status='passed' requires passed=True, exit_code=0, and timed_out=False."
+                )
+        elif self.status == "timed_out":
+            if not (self.timed_out is True and self.exit_code is None and self.passed is False):
+                raise ValueError(
+                    "status='timed_out' requires timed_out=True, exit_code=None, and passed=False."
+                )
+        elif self.status == "skipped":
+            if not (self.exit_code is None and self.passed is False and self.timed_out is False):
+                raise ValueError(
+                    "status='skipped' requires exit_code=None, passed=False, and timed_out=False."
+                )
+        elif self.status == "failed" and not (
+            self.passed is False and self.timed_out is False and self.exit_code != 0
+        ):
+            raise ValueError(
+                "status='failed' requires passed=False, timed_out=False, and exit_code!=0."
+            )
+        return self
+
+
+class VerificationResultPayload(BaseModel):
+    """Immutable event payload recording one deterministic verification suite run."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    verification_id: str = Field(min_length=1)
+    image: str = Field(min_length=1)
+    user: str = Field(min_length=3)
+    worktree_branch: str = Field(min_length=1)
+    head_commit: str | None = None
+    passed: bool
+    timed_out: bool
+    total_duration_seconds: float = Field(ge=0.0)
+    checks: list[VerificationCheckEvidence] = Field(
+        min_length=1,
+        max_length=MAX_VERIFICATION_CHECKS_COUNT,
+    )
+    summary: str = Field(min_length=1)
+
+    @field_validator("summary")
+    @classmethod
+    def _validate_summary_bytes(cls, value: str) -> str:
+        return _check_text_bytes(value, "summary", MAX_VERIFICATION_SUMMARY_BYTES)
+
+    @model_validator(mode="after")
+    def _validate_aggregate_flags(self) -> VerificationResultPayload:
+        expected_passed = all(c.status == "passed" for c in self.checks)
+        if self.passed != expected_passed:
+            raise ValueError(
+                f"passed ({self.passed}) must match all checks having status='passed' "
+                f"({expected_passed})."
+            )
+        expected_timed_out = any(c.timed_out for c in self.checks)
+        if self.timed_out != expected_timed_out:
+            raise ValueError(
+                f"timed_out ({self.timed_out}) must match any check having timed_out=True "
+                f"({expected_timed_out})."
+            )
+        return self
+
+
+def validate_verification_payload_limits(payload: VerificationResultPayload) -> None:
+    """Enforce UTF-8 byte limits on a ``VerificationResultPayload``."""
+    _check_text_bytes(payload.summary, "summary", MAX_VERIFICATION_SUMMARY_BYTES)
+    if len(payload.checks) == 0:
+        raise ValueError("checks must contain at least one verification check.")
+    if len(payload.checks) > MAX_VERIFICATION_CHECKS_COUNT:
+        raise ValueError(
+            f"checks count exceeds limit: {len(payload.checks)} > max "
+            f"{MAX_VERIFICATION_CHECKS_COUNT}."
+        )
+    for idx, check in enumerate(payload.checks):
+        _check_text_bytes(
+            check.stdout_excerpt,
+            f"checks[{idx}].stdout_excerpt",
+            MAX_VERIFICATION_OUTPUT_EXCERPT_BYTES,
+        )
+        _check_text_bytes(
+            check.stderr_excerpt,
+            f"checks[{idx}].stderr_excerpt",
+            MAX_VERIFICATION_OUTPUT_EXCERPT_BYTES,
+        )
+        _check_text_bytes(
+            check.message,
+            f"checks[{idx}].message",
+            MAX_VERIFICATION_MESSAGE_BYTES,
+        )
+    _check_json_bytes_bounded(
+        payload.model_dump(mode="json"),
+        "verification payload",
+        MAX_VERIFICATION_PAYLOAD_BYTES,
+    )
 
 
 class ResultStatus(StrEnum):
