@@ -14,13 +14,13 @@ The repository is actively building that foundation. It currently includes the d
 - Supports an offline `MockProvider` and official Gemini, OpenAI, and Anthropic REST adapters using API-key header authentication behind a shared abortable HTTPS transport.
 - Validates provider responses and blocks redirects that could send API keys to another origin.
 - Supports cancellable TCP/TLS setup and in-flight HTTP requests, with cancellation recorded through the orchestration workflow.
-- Provides a CLI for task management, provider checks, single-step planning with human approval, single-step proposal-only Developer and Reviewer requests, the offline mock workflow, and isolated Git worktree/patch/verification operations (`create`, `status`, `apply-check`, `apply`, `verify`, `remove`).
+- Provides a CLI for task management, provider checks, single-step planning with human approval, single-step proposal-only Developer and Reviewer requests, the offline mock workflow, and isolated Git worktree/patch/verification operations (`create`, `status`, `apply-check`, `apply`, `verify`, `remove`, plus `task verify` in M2 Slice 5).
 
 ## Project status
 
 **Milestone 1-A and 1-B are in progress.** The Gemini, OpenAI, and Anthropic adapters, provider foundation, and single-step Architect/Developer/Reviewer CLIs are implemented with offline regression coverage. Live Architect, Developer, and Reviewer calls succeeded with `gemini-3.5-flash-lite` (using `responseJsonSchema` structured output); live OpenAI and Anthropic API checks have not yet been run. Cloud IAM/ADC wiring, model routing, streaming, and database migration/lease work remain open.
 
-Kerno does not yet execute arbitrary user prompts as an autonomous coding loop. Full prompt-injection defenses, payload-size limits, and runtime guardrails are part of Milestone 1-B. Milestone 2 now includes isolated Git worktrees and manually invoked, SHA-256-verified patch operations; Docker sandboxing and automated verification are still planned. See the [roadmap](docs/ROADMAP.md) for the full plan and completion state.
+Kerno does not yet execute arbitrary user prompts as an autonomous coding loop. Full prompt-injection defenses, payload-size limits, and runtime guardrails are part of Milestone 1-B. Milestone 2 includes isolated Git worktrees, SHA-256-verified patch operations, and the hardened non-root Docker verification sandbox (`kerno workspace verify`, M2 Slice 4). M2 Slice 5 (`kerno workspace verify --check/--fail-fast` and `kerno task verify` for fixed `pytest`, `Ruff check`, and `Ruff format --check` checks with immutable `VERIFICATION_RECORDED` events) is in progress; type checks (`mypy`/`pyright`), `Bandit`, and `Gitleaks` remain deferred. See the [roadmap](docs/ROADMAP.md) for the full plan and completion state.
 
 ## Quickstart
 
@@ -106,11 +106,17 @@ When the target repository has a clean working tree and ignores `.kerno/` in `.g
 # 5. Run fixed pytest inside an already-built local Docker image (read-only worktree mount, no network)
 .\.venv\Scripts\kerno.exe workspace verify <task_id> --image <local-image> --repo .
 
+# 5b. Optionally select fixed allowlisted checks and fail-fast mode (M2 Slice 5; DB-free)
+.\.venv\Scripts\kerno.exe workspace verify <task_id> --image <local-image> --repo . --check pytest --check ruff_check --check ruff_format_check --fail-fast
+
+# 5c. DB-backed verification persisting immutable VERIFICATION_RECORDED event (requires VERIFYING state; no auto-transition)
+.\.venv\Scripts\kerno.exe --db .kerno/demo.db task verify <task_id> --image <local-image> --repo .
+
 # 6. Safely remove a clean managed worktree (never force-removes or deletes ignored files)
 .\.venv\Scripts\kerno.exe workspace remove <task_id> --repo .
 ```
 
-`workspace apply-check` and `workspace apply` read the patch file as data (rejecting symlinks, non-regular files, and patches larger than `1_048_576` bytes), pipe bytes over `stdin` with `shell=False`, never pass `--unsafe-paths`, and never run tests, commit, merge, or push. `workspace apply` requires a clean worktree, a matching 64-character hex SHA-256 digest, a passing `git apply --check`, and rejects patches that create, modify, rename, type-change, or delete Git symlinks (`120000`) or submodules (`160000`) using an isolated temporary Git index. `workspace verify` never pulls images automatically, runs as an explicit non-root numeric `UID:GID` (default `65534:65534`), mounts only the task worktree read-only, keeps a bounded writable `/tmp` (`mode=1777`), disables networking, drops capabilities, enforces CPU/memory/PID/tmpfs/time limits, passes no host API keys, overrides image `ENTRYPOINT` with `--entrypoint=python`, and returns bounded redacted output for `python -m pytest -p no:cacheprovider`.
+`workspace apply-check` and `workspace apply` read the patch file as data (rejecting symlinks, non-regular files, and patches larger than `1_048_576` bytes), pipe bytes over `stdin` with `shell=False`, never pass `--unsafe-paths`, and never run tests, commit, merge, or push. `workspace apply` requires a clean worktree, a matching 64-character hex SHA-256 digest, a passing `git apply --check`, and rejects patches that create, modify, rename, type-change, or delete Git symlinks (`120000`) or submodules (`160000`) using an isolated temporary Git index. `workspace verify` never pulls images automatically, runs as an explicit non-root numeric `UID:GID` (default `65534:65534`), mounts only the task worktree read-only, keeps a bounded writable `/tmp` (`mode=1777`), disables networking, drops capabilities, enforces CPU/memory/PID/tmpfs/time limits, passes no host API keys, overrides image `ENTRYPOINT` with `--entrypoint=python`, and returns bounded redacted output for `python -m pytest -p no:cacheprovider`. Passing repeatable `--check` (`pytest`, `ruff_check`, `ruff_format_check`) and/or `--fail-fast` runs the fixed allowlisted suite (`ruff` uses `--no-cache`). `task verify` requires the task to be in `VERIFYING` before launching Docker, runs the suite outside any SQLite lock, and appends an immutable, CAS-checked `VERIFICATION_RECORDED` event without auto-transitioning workflow state. Type checks (`mypy`/`pyright`), `Bandit`, and `Gitleaks` are deferred and not yet implemented.
 
 ## Verification
 

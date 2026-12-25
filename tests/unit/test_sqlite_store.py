@@ -582,3 +582,84 @@ def test_update_task_and_append_events_enforces_field_ownership_and_retry_budget
         ]
     finally:
         store.close()
+
+
+def test_verification_recorded_append_cas_and_immutability(tmp_path: Path) -> None:
+    db_file = tmp_path / "verify_evt.db"
+    store = _make_store(db_file)
+    try:
+        task = TaskRecord(
+            task_id="ver-1",
+            title="Verify task",
+            description="Check immutable verification event",
+            state=WorkflowState.VERIFYING,
+            retry_count=1,
+            max_retries=3,
+        )
+        store.create_task(
+            task,
+            TaskEvent(
+                event_id="e-ver-init",
+                task_id="ver-1",
+                event_type=EventType.TASK_CREATED,
+                to_state=WorkflowState.VERIFYING,
+                actor="human",
+            ),
+        )
+        ver_evt = TaskEvent(
+            event_id="e-ver-ok",
+            task_id="ver-1",
+            event_type=EventType.VERIFICATION_RECORDED,
+            from_state=WorkflowState.VERIFYING,
+            to_state=WorkflowState.VERIFYING,
+            actor="verifier:docker",
+            payload={"passed": True, "summary": "All checks passed."},
+        )
+        appended = store.append_event_if_task_matches(
+            ver_evt,
+            expected_state=WorkflowState.VERIFYING,
+            expected_retry_count=1,
+        )
+        assert appended.sequence_id == 2
+        loaded = store.get_task("ver-1")
+        assert loaded is not None
+        assert loaded.state == WorkflowState.VERIFYING
+        assert loaded.retry_count == 1
+
+        # Stale state or retry_count must be rejected without writing the event.
+        stale_evt = TaskEvent(
+            event_id="e-ver-stale",
+            task_id="ver-1",
+            event_type=EventType.VERIFICATION_RECORDED,
+            from_state=WorkflowState.VERIFYING,
+            to_state=WorkflowState.VERIFYING,
+            actor="verifier:docker",
+            payload={"passed": False, "summary": "Stale result."},
+        )
+        with pytest.raises(ConcurrentModificationError):
+            store.append_event_if_task_matches(
+                stale_evt,
+                expected_state=WorkflowState.VERIFYING,
+                expected_retry_count=0,
+            )
+        with pytest.raises(ConcurrentModificationError):
+            store.append_event_if_task_matches(
+                stale_evt,
+                expected_state=WorkflowState.IMPLEMENTING,
+                expected_retry_count=1,
+            )
+        assert [e.event_id for e in store.get_events("ver-1")] == ["e-ver-init", "e-ver-ok"]
+    finally:
+        store.close()
+
+    # Append-only SQLite triggers block UPDATE and DELETE on verification events.
+    raw_conn = sqlite3.connect(str(db_file))
+    try:
+        with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+            raw_conn.execute(
+                "UPDATE task_events SET actor = 'attacker' WHERE event_id = 'e-ver-ok'"
+            )
+        with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+            raw_conn.execute("DELETE FROM task_events WHERE event_id = 'e-ver-ok'")
+    finally:
+        raw_conn.close()

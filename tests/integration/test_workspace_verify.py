@@ -15,6 +15,8 @@ from pydantic import ValidationError
 from kerno import (
     DockerVerifier,
     GitWorktreeManager,
+    VerificationCheck,
+    VerificationSuiteResult,
     WorkspaceError,
     WorkspaceVerifyConfig,
     WorkspaceVerifyResult,
@@ -483,3 +485,93 @@ def test_workspace_verify_rejects_comma_in_bind_mount_source_and_cli_bad_limit(
     )
     assert rc_root == 1
     assert "root" in capsys.readouterr().err.lower()
+
+
+def test_workspace_verify_suite_flags_and_arbitrary_check_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, _wt_path, _base_sha = _init_repo_with_worktree(tmp_path, "v_suite_repo", "verify-suite")
+
+    # 1. Repeatable --check runs only selected fixed checks in order (1 inspect + 2 runs).
+    calls = _install_fake_docker(tmp_path, monkeypatch, mode="pass")
+    rc = cli_main(
+        [
+            "--json",
+            "workspace",
+            "verify",
+            "verify-suite",
+            "--image",
+            "kerno-test-runner:local",
+            "--check",
+            "pytest",
+            "--check",
+            "ruff_check",
+            "--repo",
+            str(repo),
+        ]
+    )
+    assert rc == 0
+    suite = VerificationSuiteResult.model_validate(json.loads(capsys.readouterr().out))
+    assert suite.passed is True
+    assert suite.fail_fast is False
+    assert [c.check for c in suite.checks] == [
+        VerificationCheck.PYTEST,
+        VerificationCheck.RUFF_CHECK,
+    ]
+    assert suite.checks_passed == 2
+    assert suite.checks_failed == 0
+    assert suite.checks_skipped == 0
+    assert len(calls) == 3
+    assert calls[0]["cmd"][1:3] == ["image", "inspect"]
+    assert calls[1]["cmd"][-4:] == ["-m", "pytest", "-p", "no:cacheprovider"]
+    assert calls[2]["cmd"][-5:] == ["-m", "ruff", "check", "--no-cache", "."]
+
+    # 2. --fail-fast with failing first check skips remaining checks.
+    ff_calls = _install_fake_docker(tmp_path, monkeypatch, mode="fail")
+    rc_ff = cli_main(
+        [
+            "--json",
+            "workspace",
+            "verify",
+            "verify-suite",
+            "--image",
+            "kerno-test-runner:local",
+            "--fail-fast",
+            "--repo",
+            str(repo),
+        ]
+    )
+    assert rc_ff == 1
+    ff_suite = VerificationSuiteResult.model_validate(json.loads(capsys.readouterr().out))
+    assert ff_suite.passed is False
+    assert ff_suite.fail_fast is True
+    assert ff_suite.checks[0].status == "failed"
+    assert ff_suite.checks[1].status == "skipped"
+    assert ff_suite.checks[1].container_name is None
+    assert ff_suite.checks[2].status == "skipped"
+    assert ff_suite.checks[2].container_name is None
+    assert ff_suite.checks_failed == 1
+    assert ff_suite.checks_skipped == 2
+    assert len(ff_calls) == 2  # 1 inspect + 1 failed run
+
+    # 3. Arbitrary/non-allowlisted check names are rejected before spawning Docker.
+    bad_calls = _install_fake_docker(tmp_path, monkeypatch, mode="pass")
+    for bad_check in ("bandit", "pytest; rm -rf /"):
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main(
+                [
+                    "workspace",
+                    "verify",
+                    "verify-suite",
+                    "--image",
+                    "kerno-test-runner:local",
+                    "--check",
+                    bad_check,
+                    "--repo",
+                    str(repo),
+                ]
+            )
+        assert exc_info.value.code != 0
+    assert bad_calls == []
