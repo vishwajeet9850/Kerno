@@ -54,6 +54,12 @@ from kerno.providers import (
 from kerno.security import RedactingLogFilter, configure_logging, redact_text, redact_value
 from kerno.state_machine import ALLOWED_TRANSITIONS, TERMINAL_STATES, WorkflowStateMachine
 from kerno.storage import SQLiteTaskEventStore, TaskEventStore
+from kerno.verify import (
+    MAX_VERIFY_OUTPUT_BYTES,
+    DockerVerifier,
+    WorkspaceVerifyConfig,
+    WorkspaceVerifyResult,
+)
 from kerno.workspace import (
     MAX_PATCH_BYTES,
     GitWorktreeManager,
@@ -68,6 +74,7 @@ __version__ = "0.1.0"
 __all__ = [
     "ALLOWED_TRANSITIONS",
     "MAX_PATCH_BYTES",
+    "MAX_VERIFY_OUTPUT_BYTES",
     "TERMINAL_STATES",
     "AgentResult",
     "AgentRole",
@@ -79,6 +86,7 @@ __all__ = [
     "CancellationToken",
     "ConcurrentModificationError",
     "ConfigError",
+    "DockerVerifier",
     "EventType",
     "GeminiProvider",
     "GitWorktreeManager",
@@ -124,6 +132,8 @@ __all__ = [
     "WorkflowStateMachine",
     "WorkspaceError",
     "WorkspaceInfo",
+    "WorkspaceVerifyConfig",
+    "WorkspaceVerifyResult",
     "__version__",
     "configure_logging",
     "redact_text",

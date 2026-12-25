@@ -14,7 +14,7 @@ The repository is actively building that foundation. It currently includes the d
 - Supports an offline `MockProvider` and official Gemini, OpenAI, and Anthropic REST adapters using API-key header authentication behind a shared abortable HTTPS transport.
 - Validates provider responses and blocks redirects that could send API keys to another origin.
 - Supports cancellable TCP/TLS setup and in-flight HTTP requests, with cancellation recorded through the orchestration workflow.
-- Provides a CLI for task management, provider checks, single-step planning with human approval, single-step proposal-only Developer and Reviewer requests, the offline mock workflow, and isolated Git worktree/patch operations (`create`, `status`, `apply-check`, `apply`, `remove`).
+- Provides a CLI for task management, provider checks, single-step planning with human approval, single-step proposal-only Developer and Reviewer requests, the offline mock workflow, and isolated Git worktree/patch/verification operations (`create`, `status`, `apply-check`, `apply`, `verify`, `remove`).
 
 ## Project status
 
@@ -103,11 +103,14 @@ When the target repository has a clean working tree and ignores `.kerno/` in `.g
 # 4. Explicitly apply the exact SHA-256-verified patch inside the task worktree
 .\.venv\Scripts\kerno.exe workspace apply <task_id> --patch path/to/change.patch --expected-sha256 <sha256> --repo .
 
-# 5. Safely remove a clean managed worktree (never force-removes or deletes ignored files)
+# 5. Run fixed pytest inside an already-built local Docker image (read-only worktree mount, no network)
+.\.venv\Scripts\kerno.exe workspace verify <task_id> --image <local-image> --repo .
+
+# 6. Safely remove a clean managed worktree (never force-removes or deletes ignored files)
 .\.venv\Scripts\kerno.exe workspace remove <task_id> --repo .
 ```
 
-`workspace apply-check` and `workspace apply` read the patch file as data (rejecting symlinks, non-regular files, and patches larger than `1_048_576` bytes), pipe bytes over `stdin` with `shell=False`, never pass `--unsafe-paths`, and never run tests, commit, merge, or push. `workspace apply` requires a clean worktree, a matching 64-character hex SHA-256 digest, a passing `git apply --check`, and rejects patches that create, modify, rename, type-change, or delete Git symlinks (`120000`) or submodules (`160000`) using an isolated temporary Git index.
+`workspace apply-check` and `workspace apply` read the patch file as data (rejecting symlinks, non-regular files, and patches larger than `1_048_576` bytes), pipe bytes over `stdin` with `shell=False`, never pass `--unsafe-paths`, and never run tests, commit, merge, or push. `workspace apply` requires a clean worktree, a matching 64-character hex SHA-256 digest, a passing `git apply --check`, and rejects patches that create, modify, rename, type-change, or delete Git symlinks (`120000`) or submodules (`160000`) using an isolated temporary Git index. `workspace verify` never pulls images automatically, mounts only the task worktree read-only, disables networking, drops capabilities, enforces CPU/memory/PID/tmpfs/time limits, passes no host API keys, and returns bounded redacted output for `python -m pytest -p no:cacheprovider`.
 
 ## Verification
 

@@ -21,6 +21,15 @@ from kerno.providers.mock import MockProvider
 from kerno.providers.openai import OpenAIProvider
 from kerno.security import configure_logging, redact_text
 from kerno.storage.sqlite import SQLiteTaskEventStore
+from kerno.verify import (
+    DEFAULT_VERIFY_CPUS,
+    DEFAULT_VERIFY_MEMORY,
+    DEFAULT_VERIFY_PIDS_LIMIT,
+    DEFAULT_VERIFY_TIMEOUT_SECONDS,
+    DEFAULT_VERIFY_TMPFS_MB,
+    DockerVerifier,
+    WorkspaceVerifyConfig,
+)
 from kerno.workspace import GitWorktreeManager
 
 
@@ -279,6 +288,51 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Expected 64-character hex SHA-256 digest of the patch bytes.",
     )
     apply_p.add_argument(
+        "--repo",
+        type=Path,
+        default=Path.cwd(),
+        help="Target repository root (defaults to current working directory).",
+    )
+    verify_p = ws_sub.add_parser(
+        "verify",
+        help="Run the fixed pytest suite inside a sandboxed local Docker container.",
+    )
+    verify_p.add_argument("task_id", help="Validated task identifier.")
+    verify_p.add_argument(
+        "--image",
+        required=True,
+        help="Explicitly identified pre-built local Docker image (never pulled automatically).",
+    )
+    verify_p.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_VERIFY_TIMEOUT_SECONDS,
+        help=f"Wall-clock timeout in seconds (default {DEFAULT_VERIFY_TIMEOUT_SECONDS}).",
+    )
+    verify_p.add_argument(
+        "--cpus",
+        type=float,
+        default=DEFAULT_VERIFY_CPUS,
+        help=f"Container CPU limit (default {DEFAULT_VERIFY_CPUS}).",
+    )
+    verify_p.add_argument(
+        "--memory",
+        default=DEFAULT_VERIFY_MEMORY,
+        help=f"Container memory and swap limit (default {DEFAULT_VERIFY_MEMORY}).",
+    )
+    verify_p.add_argument(
+        "--pids-limit",
+        type=int,
+        default=DEFAULT_VERIFY_PIDS_LIMIT,
+        help=f"Container process limit (default {DEFAULT_VERIFY_PIDS_LIMIT}).",
+    )
+    verify_p.add_argument(
+        "--tmpfs-mb",
+        type=int,
+        default=DEFAULT_VERIFY_TMPFS_MB,
+        help=f"Bounded writable /tmp tmpfs size in MiB (default {DEFAULT_VERIFY_TMPFS_MB}).",
+    )
+    verify_p.add_argument(
         "--repo",
         type=Path,
         default=Path.cwd(),
@@ -610,6 +664,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 _emit(apply_result.model_dump(mode="json"), as_json=args.json_output)
                 return 0 if apply_result.applied else 1
+            elif ws_cmd == "verify":
+                verifier = DockerVerifier(args.repo)
+                verify_config = WorkspaceVerifyConfig(
+                    image=args.image,
+                    timeout_seconds=args.timeout,
+                    cpus=args.cpus,
+                    memory=args.memory,
+                    pids_limit=args.pids_limit,
+                    tmpfs_mb=args.tmpfs_mb,
+                )
+                verify_result = verifier.verify(args.task_id, verify_config)
+                _emit(verify_result.model_dump(mode="json"), as_json=args.json_output)
+                return 0 if verify_result.passed else 1
             else:
                 raise ValueError(f"Unsupported workspace command: {ws_cmd}")
             _emit(info.model_dump(mode="json"), as_json=args.json_output)

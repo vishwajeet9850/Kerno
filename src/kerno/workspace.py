@@ -703,10 +703,10 @@ class GitWorktreeManager:
             note=note,
         )
 
-    def _require_clean_registered_worktree(
+    def require_registered_worktree(
         self, task_id: str, *, operation: str
     ) -> tuple[str, Path, Path, str]:
-        """Validate and return ``(safe_id, repo_root, resolved_wt, current_branch)``."""
+        """Validate an existing registered task worktree without requiring it to be clean."""
         safe_id = validate_task_id(task_id)
         repo_root, main_wt = self._resolve_repo_root()
         worktrees_root, worktree_path, _meta_root, _meta_path = self._managed_paths(
@@ -724,13 +724,21 @@ class GitWorktreeManager:
                 f"Registered task worktree does not exist for task '{safe_id}': '{resolved_wt}'."
             )
 
-        dirty_lines = self._status_lines(resolved_wt)
-        if dirty_lines:
-            raise WorkspaceError(f"Worktree '{resolved_wt}' is not clean; refusing {operation}.")
-
         current_branch = self._run_git(
             ["rev-parse", "--abbrev-ref", "HEAD"], cwd=resolved_wt
         ).stdout.strip()
+        return safe_id, repo_root, resolved_wt, current_branch
+
+    def _require_clean_registered_worktree(
+        self, task_id: str, *, operation: str
+    ) -> tuple[str, Path, Path, str]:
+        """Validate and return ``(safe_id, repo_root, resolved_wt, current_branch)``."""
+        safe_id, repo_root, resolved_wt, current_branch = self.require_registered_worktree(
+            task_id, operation=operation
+        )
+        dirty_lines = self._status_lines(resolved_wt)
+        if dirty_lines:
+            raise WorkspaceError(f"Worktree '{resolved_wt}' is not clean; refusing {operation}.")
         return safe_id, repo_root, resolved_wt, current_branch
 
     def apply_check(
