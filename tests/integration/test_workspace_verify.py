@@ -191,6 +191,7 @@ def test_workspace_verify_success_argv_env_isolation_and_dirty_worktree(
     assert result.exit_code == 0
     assert result.branch == "kerno/verify-ok"
     assert result.image == "kerno-test-runner:local"
+    assert result.user == "65534:65534"
     assert result.command == ["python", "-m", "pytest", "-p", "no:cacheprovider"]
     assert "5 passed" in result.stdout
     assert result.stdout_truncated is False
@@ -206,6 +207,7 @@ def test_workspace_verify_success_argv_env_isolation_and_dirty_worktree(
     assert "--pull=never" in argv
     assert "--network=none" in argv
     assert "--read-only" in argv
+    assert "--user=65534:65534" in argv
     assert "--cap-drop=ALL" in argv
     assert "--security-opt=no-new-privileges" in argv
     assert "--cpus=1.0" in argv
@@ -213,7 +215,7 @@ def test_workspace_verify_success_argv_env_isolation_and_dirty_worktree(
     assert "--memory-swap=512m" in argv
     assert "--pids-limit=128" in argv
     assert "--workdir=/workspace" in argv
-    assert "/tmp:rw,noexec,nosuid,nodev,size=64m" in argv  # noqa: S108
+    assert "/tmp:rw,noexec,nosuid,nodev,mode=1777,size=64m" in argv  # noqa: S108
     assert f"type=bind,source={wt_path},target=/workspace,readonly" in argv
     assert "--entrypoint=python" in argv
     assert argv.index("--entrypoint=python") < argv.index("kerno-test-runner:local")
@@ -412,6 +414,14 @@ def test_workspace_verify_rejects_invalid_images_and_limits(
         {"cpus": 17},
         {"pids_limit": 8},
         {"tmpfs_mb": 4},
+        {"user": "0:0"},
+        {"user": "0:65534"},
+        {"user": "65534:0"},
+        {"user": "root"},
+        {"user": "root:root"},
+        {"user": "nobody:nogroup"},
+        {"user": ""},
+        {"user": "-1:1000"},
     ):
         with pytest.raises((WorkspaceError, ValidationError)):
             WorkspaceVerifyConfig(image="kerno-test-runner:local", **kwargs)
@@ -457,3 +467,19 @@ def test_workspace_verify_rejects_comma_in_bind_mount_source_and_cli_bad_limit(
     )
     assert rc == 1
     assert "Error:" in capsys.readouterr().err
+
+    rc_root = cli_main(
+        [
+            "workspace",
+            "verify",
+            "verify-comma",
+            "--image",
+            "kerno-test-runner:local",
+            "--user",
+            "0:0",
+            "--repo",
+            str(repo),
+        ]
+    )
+    assert rc_root == 1
+    assert "root" in capsys.readouterr().err.lower()

@@ -11,7 +11,7 @@ After creating an isolated task worktree (ADR-0007), validating a patch (ADR-000
 ## Decision
 
 1. **Standalone verifier module:** Implement `DockerVerifier` in `src/kerno/verify.py` (with `WorkspaceVerifyConfig`, `WorkspaceVerifyResult`, and `MAX_VERIFY_OUTPUT_BYTES = 65_536`). Reuse `GitWorktreeManager.require_registered_worktree()` (allows dirty worktrees containing applied patches; rejects invalid task IDs, missing/unregistered/symlinked worktrees, and the main checkout).
-2. **CLI contract:** Add `kerno workspace verify <task_id> --image <image> [--repo PATH] [--timeout SECONDS] [--cpus N] [--memory LIMIT] [--pids-limit N] [--tmpfs-mb N]`. Emit `WorkspaceVerifyResult` and exit `0` only when the container exits `0` without timing out; exit `1` on test failure, timeout, or precondition/availability error.
+2. **CLI contract:** Add `kerno workspace verify <task_id> --image <image> [--repo PATH] [--timeout SECONDS] [--cpus N] [--memory LIMIT] [--pids-limit N] [--tmpfs-mb N] [--user UID:GID]`. Emit `WorkspaceVerifyResult` (including the executed numeric `user`) and exit `0` only when the container exits `0` without timing out; exit `1` on test failure, timeout, or precondition/availability error.
 3. **Explicit pre-built image (no auto-pull):**
    - Require `--image` explicitly; validate syntax (`^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$`, no leading `-`, no whitespace or shell metacharacters).
    - Verify local availability with `docker image inspect -- <image>` before launching a container, and always pass `--pull=never` to `docker run`.
@@ -19,7 +19,8 @@ After creating an isolated task worktree (ADR-0007), validating a patch (ADR-000
 4. **Hardened container boundary:**
    - Mount **only** the resolved task worktree read-only (`--mount type=bind,source=<resolved_wt>,target=/workspace,readonly`), rejecting source paths containing commas, CR, LF, or NUL to avoid `--mount` CSV injection. Do not mount the main repository or host `.git` directory.
    - Disable networking (`--network=none`).
-   - Read-only container root (`--read-only`) with bounded writable temporary space (`--tmpfs /tmp:rw,noexec,nosuid,nodev,size=<N>m`, default `64m`).
+   - Run as an explicit non-root numeric user (`--user=<uid>:<gid>`, default `65534:65534`), rejecting usernames as well as UID or GID `0` to prevent root execution inside the container.
+   - Read-only container root (`--read-only`) with bounded writable temporary space (`--tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777,size=<N>m`, default `64m`) so `/tmp` stays writable by the non-root user for `pytest`.
    - Drop all capabilities (`--cap-drop=ALL`) and disallow privilege escalation (`--security-opt=no-new-privileges`).
    - Enforce resource limits: `--cpus` (default `1.0`, range `(0, 16]`), `--memory` and matching `--memory-swap` (default `512m`, range `64m`–`16g`), `--pids-limit` (default `128`, range `16`–`4096`), and wall-clock timeout (default `120s`, range `(0, 600]`).
    - Clean up containers with `--rm`, and on timeout kill the local `docker` client and issue a best-effort `docker rm -f -- <container_name>`.

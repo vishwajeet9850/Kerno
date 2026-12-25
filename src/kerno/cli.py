@@ -27,6 +27,7 @@ from kerno.verify import (
     DEFAULT_VERIFY_PIDS_LIMIT,
     DEFAULT_VERIFY_TIMEOUT_SECONDS,
     DEFAULT_VERIFY_TMPFS_MB,
+    DEFAULT_VERIFY_USER,
     DockerVerifier,
     WorkspaceVerifyConfig,
 )
@@ -331,6 +332,14 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_VERIFY_TMPFS_MB,
         help=f"Bounded writable /tmp tmpfs size in MiB (default {DEFAULT_VERIFY_TMPFS_MB}).",
+    )
+    verify_p.add_argument(
+        "--user",
+        default=DEFAULT_VERIFY_USER,
+        help=(
+            f"Explicit non-root numeric UID:GID for the container process "
+            f"(default {DEFAULT_VERIFY_USER})."
+        ),
     )
     verify_p.add_argument(
         "--repo",
@@ -673,6 +682,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     memory=args.memory,
                     pids_limit=args.pids_limit,
                     tmpfs_mb=args.tmpfs_mb,
+                    user=args.user,
                 )
                 verify_result = verifier.verify(args.task_id, verify_config)
                 _emit(verify_result.model_dump(mode="json"), as_json=args.json_output)

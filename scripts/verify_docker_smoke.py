@@ -118,11 +118,19 @@ def run_smoke(image: str) -> None:
         _run_checked(git_exe, ["config", "user.email", "smoke@example.invalid"], cwd=repo)
         (repo / ".gitignore").write_text(".kerno/\n", encoding="utf-8")
         (repo / "test_smoke.py").write_text(
-            "import os\n\n"
-            "def test_smoke() -> None:\n"
+            "import os\n"
+            "from pathlib import Path\n\n"
+            "def test_smoke(tmp_path: Path) -> None:\n"
             "    assert 1 + 1 == 2\n"
+            "    assert os.getuid() != 0\n"
+            "    assert os.geteuid() != 0\n"
+            "    assert os.getgid() != 0\n"
+            "    assert os.getegid() != 0\n"
             "    assert os.environ.get('PYTHONDONTWRITEBYTECODE') == '1'\n"
-            "    assert os.environ.get('OPENAI_API_KEY') is None\n",
+            "    assert os.environ.get('OPENAI_API_KEY') is None\n"
+            "    probe = tmp_path / 'writable.txt'\n"
+            "    probe.write_text('ok', encoding='utf-8')\n"
+            "    assert probe.read_text(encoding='utf-8') == 'ok'\n",
             encoding="utf-8",
         )
         _run_checked(git_exe, ["add", ".gitignore", "test_smoke.py"], cwd=repo)
@@ -153,6 +161,8 @@ def run_smoke(image: str) -> None:
             )
         if result.command != ["python", "-m", "pytest", "-p", "no:cacheprovider"]:
             raise RuntimeError(f"Unexpected command recorded: {result.command!r}")
+        if result.user != "65534:65534":
+            raise RuntimeError(f"Unexpected container user recorded: {result.user!r}")
         if "1 passed" not in result.stdout:
             raise RuntimeError(f"Expected '1 passed' in pytest stdout, got: {result.stdout!r}")
         if FAIL_ENTRYPOINT_SENTINEL in result.stdout or FAIL_ENTRYPOINT_SENTINEL in result.stderr:

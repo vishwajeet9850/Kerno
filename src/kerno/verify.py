@@ -45,12 +45,15 @@ MAX_VERIFY_PIDS_LIMIT = 4096
 DEFAULT_VERIFY_TMPFS_MB = 64
 MIN_VERIFY_TMPFS_MB = 16
 MAX_VERIFY_TMPFS_MB = 1024
+DEFAULT_VERIFY_USER = "65534:65534"
 
 _FIXED_VERIFY_ENTRYPOINT = "python"
 _FIXED_VERIFY_ARGS: tuple[str, ...] = ("-m", "pytest", "-p", "no:cacheprovider")
 _FIXED_VERIFY_COMMAND: tuple[str, ...] = (_FIXED_VERIFY_ENTRYPOINT, *_FIXED_VERIFY_ARGS)
 _IMAGE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$")
 _MEMORY_RE = re.compile(r"^([1-9][0-9]*)([mMgG])$")
+_USER_ID_RE = re.compile(r"^([0-9]+):([0-9]+)$")
+_MAX_NUMERIC_ID = 2_147_483_647
 _MIN_MEMORY_MB = 64
 _MAX_MEMORY_MB = 16_384
 _READ_CHUNK_BYTES = 8_192
@@ -113,6 +116,27 @@ def validate_memory_limit(memory: str) -> str:
     return f"{value}{unit}"
 
 
+def validate_container_user(user: str) -> str:
+    """Validate an explicit non-root numeric ``UID:GID`` container user string."""
+    if not isinstance(user, str) or not user:
+        raise WorkspaceError("Container user must be a non-empty numeric UID:GID string.")
+    match = _USER_ID_RE.match(user)
+    if match is None:
+        raise WorkspaceError(
+            f"Invalid container user '{redact_text(user)}': "
+            "expected numeric non-root 'UID:GID' (e.g. '65534:65534')."
+        )
+    uid = int(match.group(1))
+    gid = int(match.group(2))
+    if uid == 0 or gid == 0:
+        raise WorkspaceError(
+            f"Invalid container user '{user}': root UID or GID (0) is not allowed."
+        )
+    if uid > _MAX_NUMERIC_ID or gid > _MAX_NUMERIC_ID:
+        raise WorkspaceError(f"Invalid container user '{user}': UID/GID exceeds supported range.")
+    return f"{uid}:{gid}"
+
+
 def _build_minimal_docker_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     """Return a minimal allowlisted host environment for invoking the Docker CLI."""
     source = os.environ if base_env is None else base_env
@@ -152,6 +176,7 @@ class WorkspaceVerifyConfig(BaseModel):
         ge=MIN_VERIFY_TMPFS_MB,
         le=MAX_VERIFY_TMPFS_MB,
     )
+    user: str = Field(default=DEFAULT_VERIFY_USER)
     max_output_bytes: int = Field(default=MAX_VERIFY_OUTPUT_BYTES, gt=0, le=1_048_576)
 
     @field_validator("image")
@@ -164,6 +189,11 @@ class WorkspaceVerifyConfig(BaseModel):
     def _check_memory(cls, value: str) -> str:
         return validate_memory_limit(value)
 
+    @field_validator("user")
+    @classmethod
+    def _check_user(cls, value: str) -> str:
+        return validate_container_user(value)
+
 
 class WorkspaceVerifyResult(BaseModel):
     """Structured result of running fixed pytest verification inside Docker."""
@@ -175,6 +205,7 @@ class WorkspaceVerifyResult(BaseModel):
     worktree_path: str = Field(min_length=1)
     branch: str = Field(min_length=1)
     image: str = Field(min_length=1)
+    user: str = Field(min_length=3)
     container_name: str = Field(min_length=1)
     command: list[str]
     exit_code: int | None
@@ -352,8 +383,9 @@ class DockerVerifier:
             container_name,
             "--network=none",
             "--read-only",
+            f"--user={config.user}",
             "--tmpfs",
-            f"/tmp:rw,noexec,nosuid,nodev,size={config.tmpfs_mb}m",  # noqa: S108
+            f"/tmp:rw,noexec,nosuid,nodev,mode=1777,size={config.tmpfs_mb}m",  # noqa: S108
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
             f"--cpus={config.cpus}",
@@ -427,6 +459,7 @@ class DockerVerifier:
             worktree_path=str(resolved_wt),
             branch=current_branch,
             image=config.image,
+            user=config.user,
             container_name=container_name,
             command=list(_FIXED_VERIFY_COMMAND),
             exit_code=run_out.returncode,
