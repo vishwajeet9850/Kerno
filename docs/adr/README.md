@@ -14,3 +14,4 @@ This directory records key architectural and engineering decisions for **Kerno**
 | [ADR-0008](./0008-read-only-patch-apply-check.md) | Read-Only Patch Validation (`workspace apply-check`, Milestone 2, Slice 2) | Accepted |
 | [ADR-0009](./0009-explicit-patch-apply.md) | Explicit SHA-256-Verified Patch Application (`workspace apply`, Milestone 2, Slice 3) | Accepted |
 | [ADR-0010](./0010-rename-package-and-cli-to-kerno.md) | Rename Package, CLI, Env Vars, and Runtime Paths to `kerno` | Accepted |
+| [ADR-0011](./0011-reject-symlink-and-submodule-patch-modes.md) | Reject Symlink (`120000`) and Submodule (`160000`) Patch Modes | Accepted |

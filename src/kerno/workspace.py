@@ -21,6 +21,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -47,9 +48,13 @@ _WORKTREES_SUBDIR = "worktrees"
 _META_SUBDIR = "worktree-meta"
 _BRANCH_PREFIX = "kerno/"
 _GIT_TIMEOUT_SECONDS = 30.0
-# Maximum patch size accepted by ``workspace apply-check`` (1 MiB).
+# Maximum patch size accepted by ``workspace apply-check`` and ``workspace apply`` (1 MiB).
 MAX_PATCH_BYTES = 1_048_576
 _READ_CHUNK_BYTES = 65_536
+_FORBIDDEN_GIT_MODES: dict[str, str] = {
+    "120000": "symlink",
+    "160000": "submodule",
+}
 
 
 class WorkspaceInfo(BaseModel):
@@ -118,6 +123,45 @@ def _validate_sha256_digest(digest: str) -> str:
     if not isinstance(digest, str) or not _SHA256_HEX_RE.match(digest):
         raise WorkspaceError("Expected SHA-256 digest must be exactly 64 hexadecimal characters.")
     return digest.lower()
+
+
+def _parse_forbidden_modes_from_raw_diff(raw_output: bytes) -> list[str]:
+    """Parse ``git diff-index --cached --raw -z --no-renames`` for forbidden modes."""
+    if not raw_output:
+        return []
+    parts = raw_output.split(b"\x00")
+    if parts and parts[-1] == b"":
+        parts.pop()
+    if len(parts) % 2 != 0:
+        raise WorkspaceError(
+            "Unexpected output from git diff-index --raw -z during patch mode inspection."
+        )
+
+    violations: list[str] = []
+    for idx in range(0, len(parts), 2):
+        meta = parts[idx].decode("utf-8", errors="replace")
+        path_text = parts[idx + 1].decode("utf-8", errors="replace")
+        if not meta.startswith(":"):
+            raise WorkspaceError(
+                "Malformed metadata record from git diff-index during patch mode inspection."
+            )
+        fields = meta[1:].split(" ")
+        if len(fields) != 5:
+            raise WorkspaceError(
+                "Unexpected metadata field count from git diff-index during patch mode inspection."
+            )
+        old_mode, new_mode, _old_oid, _new_oid, status = fields
+        if status.startswith(("R", "C")):
+            raise WorkspaceError("Unexpected rename/copy record from git diff-index --no-renames.")
+        matched_kinds: list[str] = []
+        for mode in (old_mode, new_mode):
+            kind = _FORBIDDEN_GIT_MODES.get(mode)
+            if kind is not None and kind not in matched_kinds:
+                matched_kinds.append(kind)
+        if matched_kinds:
+            kind_label = "/".join(matched_kinds)
+            violations.append(f"{kind_label} ({old_mode} -> {new_mode}): {path_text}")
+    return violations
 
 
 def _read_patch_bytes(
@@ -301,12 +345,14 @@ class GitWorktreeManager:
         *,
         cwd: Path,
         input_bytes: bytes,
+        env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
         try:
             return subprocess.run(  # noqa: S603
                 [self._git_exe, *args],
                 cwd=str(cwd),
                 input=input_bytes,
+                env=env,
                 shell=False,
                 capture_output=True,
                 timeout=self._git_timeout_seconds,
@@ -758,6 +804,102 @@ class GitWorktreeManager:
             details=detail,
         )
 
+    def _inspect_patch_forbidden_modes(
+        self,
+        worktree_path: Path,
+        patch_data: bytes,
+    ) -> list[str]:
+        """Use Git's parser with an isolated temp index/object dir to detect forbidden modes.
+
+        Returns human-readable descriptions of any entries whose old or new mode is
+        ``120000`` (symlink) or ``160000`` (submodule). Never mutates the worktree,
+        the real Git index, the real Git object database, or repository config
+        (including ``core.splitIndex=true`` repositories, by disabling split index
+        per invocation).
+        """
+        obj_dir_raw = self._run_git(
+            ["rev-parse", "--path-format=absolute", "--git-path", "objects"],
+            cwd=worktree_path,
+        ).stdout.strip()
+        if not obj_dir_raw:
+            raise WorkspaceError("Could not resolve repository Git object directory.")
+        real_obj_dir = Path(obj_dir_raw)
+
+        with tempfile.TemporaryDirectory(prefix="kerno-patch-check-") as scratch:
+            scratch_path = Path(scratch)
+            temp_index = scratch_path / "index"
+            temp_objects = scratch_path / "objects"
+            temp_objects.mkdir()
+
+            existing_alts = os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES", "")
+            alt_dirs = (
+                f"{real_obj_dir}{os.pathsep}{existing_alts}" if existing_alts else str(real_obj_dir)
+            )
+            env = {
+                **os.environ,
+                "GIT_INDEX_FILE": str(temp_index),
+                "GIT_OBJECT_DIRECTORY": str(temp_objects),
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES": alt_dirs,
+            }
+
+            read_proc = self._run_git_bytes(
+                ["-c", "core.splitIndex=false", "read-tree", "HEAD"],
+                cwd=worktree_path,
+                input_bytes=b"",
+                env=env,
+            )
+            if read_proc.returncode != 0:
+                detail = redact_text(
+                    (read_proc.stderr or read_proc.stdout).decode("utf-8", errors="replace").strip()
+                )
+                raise WorkspaceError(
+                    "Failed to initialize temporary Git index for patch mode inspection: "
+                    f"{detail or f'exit {read_proc.returncode}'}"
+                )
+
+            apply_proc = self._run_git_bytes(
+                ["-c", "core.splitIndex=false", "apply", "--cached", "-"],
+                cwd=worktree_path,
+                input_bytes=patch_data,
+                env=env,
+            )
+            if apply_proc.returncode != 0:
+                detail = redact_text(
+                    (apply_proc.stderr or apply_proc.stdout)
+                    .decode("utf-8", errors="replace")
+                    .strip()
+                )
+                raise WorkspaceError(
+                    "Failed to parse patch in temporary Git index for mode inspection: "
+                    f"{detail or f'exit {apply_proc.returncode}'}"
+                )
+
+            diff_proc = self._run_git_bytes(
+                [
+                    "-c",
+                    "core.splitIndex=false",
+                    "diff-index",
+                    "--cached",
+                    "--raw",
+                    "-z",
+                    "--no-renames",
+                    "HEAD",
+                ],
+                cwd=worktree_path,
+                input_bytes=b"",
+                env=env,
+            )
+            if diff_proc.returncode != 0:
+                detail = redact_text(
+                    (diff_proc.stderr or diff_proc.stdout).decode("utf-8", errors="replace").strip()
+                )
+                raise WorkspaceError(
+                    "Failed to inspect patch entry modes in temporary Git index: "
+                    f"{detail or f'exit {diff_proc.returncode}'}"
+                )
+
+        return _parse_forbidden_modes_from_raw_diff(diff_proc.stdout)
+
     def apply(
         self,
         task_id: str,
@@ -826,6 +968,29 @@ class GitWorktreeManager:
                 applied=False,
                 status_lines=[],
                 message="Patch failed git apply --check; nothing was applied.",
+                details=detail,
+            )
+
+        forbidden_entries = self._inspect_patch_forbidden_modes(resolved_wt, patch_data)
+        if forbidden_entries:
+            detail = redact_text("; ".join(forbidden_entries))
+            return PatchApplyResult(
+                task_id=safe_id,
+                repo_root=str(repo_root),
+                worktree_path=str(resolved_wt),
+                branch=current_branch,
+                patch_path=str(resolved_patch),
+                patch_bytes=len(patch_data),
+                patch_sha256=actual_sha256,
+                expected_sha256=normalized_expected,
+                max_patch_bytes=max_patch_bytes,
+                checked=False,
+                applied=False,
+                status_lines=[],
+                message=(
+                    "Patch touches forbidden Git entry mode(s) "
+                    "(symlink 120000 / submodule 160000); nothing was applied."
+                ),
                 details=detail,
             )
 

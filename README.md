@@ -107,7 +107,7 @@ When the target repository has a clean working tree and ignores `.kerno/` in `.g
 .\.venv\Scripts\kerno.exe workspace remove <task_id> --repo .
 ```
 
-`workspace apply-check` and `workspace apply` read the patch file as data (rejecting symlinks, non-regular files, and patches larger than `1_048_576` bytes), pipe bytes over `stdin` with `shell=False`, never pass `--unsafe-paths`, and never run tests, commit, merge, or push. `workspace apply` requires a clean worktree, a matching 64-character hex SHA-256 digest, and a passing `git apply --check` immediately before applying.
+`workspace apply-check` and `workspace apply` read the patch file as data (rejecting symlinks, non-regular files, and patches larger than `1_048_576` bytes), pipe bytes over `stdin` with `shell=False`, never pass `--unsafe-paths`, and never run tests, commit, merge, or push. `workspace apply` requires a clean worktree, a matching 64-character hex SHA-256 digest, a passing `git apply --check`, and rejects patches that create, modify, rename, type-change, or delete Git symlinks (`120000`) or submodules (`160000`) using an isolated temporary Git index.
 
 ## Verification
 
