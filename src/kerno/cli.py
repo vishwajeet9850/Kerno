@@ -16,15 +16,19 @@ from kerno.errors import InvalidStateTransitionError, KernoError
 from kerno.models import (
     MAX_PATCH_EVENT_ACTOR_BYTES,
     MAX_PATCH_EVENT_SUMMARY_BYTES,
+    MAX_PATCH_REVERT_REASON_BYTES,
     MAX_PATCH_STATUS_LINE_BYTES,
     MAX_PATCH_STATUS_LINES_COUNT,
     MAX_PATCH_STATUS_LINES_TOTAL_BYTES,
     AgentResult,
     AgentRole,
     PatchAppliedPayload,
+    PatchRevertedPayload,
+    PatchRevertRequestedPayload,
     ResultStatus,
     VerificationCheck,
     WorkflowState,
+    extract_unified_diff_paths,
 )
 from kerno.orchestrator import Orchestrator
 from kerno.providers.anthropic import AnthropicProvider
@@ -445,6 +449,33 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_verify_options(verify_task_p)
+
+    prep_retry_p = task_sub.add_parser(
+        "prepare-retry",
+        help=(
+            "Explicitly undo the exact applied patch after failed verification, verify "
+            "preserved ignored files and clean state, and transition VERIFYING -> IMPLEMENTING "
+            "(consumes one retry; never merges, pushes, or uses reset --hard/git clean)."
+        ),
+    )
+    prep_retry_p.add_argument("task_id", help="Task identifier (must be in VERIFYING state).")
+    prep_retry_p.add_argument(
+        "--repo",
+        type=Path,
+        required=True,
+        help="Target repository root containing the task's registered worktree.",
+    )
+    prep_retry_p.add_argument(
+        "--verification-event-id",
+        default=None,
+        help="Optional event ID of the latest failed verification.recorded event.",
+    )
+    prep_retry_p.add_argument(
+        "--actor",
+        default="human",
+        help="Local operator label (agent/LLM labels are rejected).",
+    )
+    prep_retry_p.add_argument("--reason", default="", help="Optional audit reason.")
 
     # kerno workspace ...
     ws_parser = subparsers.add_parser(
@@ -934,6 +965,232 @@ def _handle_task_apply_patch(args: argparse.Namespace, settings: Settings) -> in
             store.close()
 
 
+def _handle_task_prepare_retry(args: argparse.Namespace, settings: Settings) -> int:
+    is_memory = str(settings.db_path) == ":memory:"
+    orchestrator: Orchestrator | None = None
+    store: SQLiteTaskEventStore | None = None
+    intent_event_id: str | None = None
+    revert_applied = False
+    base_commit: str | None = None
+    orchestrator, store = _create_orchestrator(settings)
+    try:
+        ctx = orchestrator.get_verification_retry_candidate(
+            args.task_id,
+            verification_event_id=args.verification_event_id,
+            actor=args.actor,
+        )
+        base_commit = ctx.base_commit
+        task = ctx.task
+        if not is_memory:
+            store.close()
+            store = None
+            orchestrator = None
+
+        patch_paths = extract_unified_diff_paths(ctx.unified_diff)
+        patch_bytes = ctx.unified_diff.encode("utf-8")
+        manager = GitWorktreeManager(args.repo)
+        live_snap = manager.snapshot(args.task_id)
+        live_ignored_fp = manager.ignored_fingerprint(args.task_id, exclude_paths=patch_paths)
+        ws_info = manager.status(args.task_id)
+        live_clean = ws_info.clean is True and len(ws_info.status_lines) == 0
+
+        already_reverted_clean = False
+        if ctx.open_revert_request_event_id is not None:
+            intent_event_id = ctx.open_revert_request_event_id
+            if (
+                live_snap.branch == ctx.worktree_branch
+                and live_snap.head_commit_sha == ctx.base_commit
+                and live_snap.fingerprint == ctx.expected_worktree_fingerprint
+            ):
+                if (
+                    ctx.expected_preserved_ignored_fingerprint is None
+                    or live_ignored_fp != ctx.expected_preserved_ignored_fingerprint
+                ):
+                    raise InvalidStateTransitionError(
+                        task.state.value,
+                        WorkflowState.IMPLEMENTING.value,
+                        "Pre-existing ignored files changed after revert intent was recorded; "
+                        "refusing to resume patch reversal.",
+                    )
+            elif (
+                live_snap.branch == ctx.worktree_branch
+                and live_snap.head_commit_sha == ctx.base_commit
+                and live_clean
+                and ctx.expected_preserved_ignored_fingerprint is not None
+                and live_ignored_fp == ctx.expected_preserved_ignored_fingerprint
+            ):
+                already_reverted_clean = True
+            else:
+                raise InvalidStateTransitionError(
+                    task.state.value,
+                    WorkflowState.IMPLEMENTING.value,
+                    f"Open revert intent '{intent_event_id}' cannot be resumed because the live "
+                    "worktree matches neither the pre-revert snapshot nor the clean post-revert "
+                    "state with preserved ignored files.",
+                )
+        else:
+            if (
+                live_snap.branch != ctx.worktree_branch
+                or live_snap.head_commit_sha != ctx.base_commit
+                or live_snap.fingerprint != ctx.expected_worktree_fingerprint
+            ):
+                raise InvalidStateTransitionError(
+                    task.state.value,
+                    WorkflowState.IMPLEMENTING.value,
+                    "Live worktree snapshot does not match the recorded applied-patch "
+                    "fingerprint (worktree drift detected); refusing to undo patch.",
+                )
+
+        safe_requested_by = _trim_utf8(args.actor, MAX_PATCH_EVENT_ACTOR_BYTES) or "human"
+        safe_reason = _trim_utf8(args.reason, MAX_PATCH_REVERT_REASON_BYTES)
+        reverted_fp: str
+        preserved_ignored_fp = live_ignored_fp
+
+        with tempfile.TemporaryDirectory(prefix="kerno-revert-patch-") as scratch:
+            patch_file = Path(scratch) / "applied.patch"
+            patch_file.write_bytes(patch_bytes)
+
+            if not already_reverted_clean:
+                rev_check = manager.revert_patch_check(
+                    args.task_id,
+                    patch_file,
+                    expected_sha256=ctx.patch_sha256,
+                    expected_worktree_fingerprint=ctx.expected_worktree_fingerprint,
+                )
+                if not rev_check.valid:
+                    _emit(
+                        {
+                            "checked": True,
+                            "reverted": False,
+                            "revert_check": redact_value(rev_check.model_dump(mode="json")),
+                            "task_state": task.state.value,
+                        },
+                        as_json=args.json_output,
+                    )
+                    return 1
+
+                if intent_event_id is None:
+                    if orchestrator is None or store is None:
+                        orchestrator, store = _create_orchestrator(settings)
+                    intent_payload = PatchRevertRequestedPayload(
+                        patch_applied_event_id=ctx.patch_applied_event_id,
+                        source_event_id=ctx.source_event_id,
+                        source_request_id=ctx.source_request_id,
+                        verification_event_id=ctx.verification_event_id,
+                        patch_sha256=ctx.patch_sha256,
+                        patch_bytes=ctx.patch_bytes,
+                        worktree_branch=ctx.worktree_branch,
+                        base_commit=ctx.base_commit,
+                        expected_worktree_fingerprint=ctx.expected_worktree_fingerprint,
+                        expected_preserved_ignored_fingerprint=live_ignored_fp,
+                        worktree_ignored_policy="included",
+                        requested_by=safe_requested_by,
+                        reason=safe_reason,
+                        summary=_trim_utf8(
+                            "Intent recorded to reverse failed-verification patch cleanly.",
+                            MAX_PATCH_EVENT_SUMMARY_BYTES,
+                        ),
+                    )
+                    intent_ev = orchestrator.record_patch_revert_requested(
+                        args.task_id,
+                        intent_payload,
+                        expected_state=task.state,
+                        expected_retry_count=task.retry_count,
+                    )
+                    intent_event_id = intent_ev.event_id
+                    if not is_memory:
+                        store.close()
+                        store = None
+                        orchestrator = None
+
+                rev_result = manager.revert_patch(
+                    args.task_id,
+                    patch_file,
+                    expected_sha256=ctx.patch_sha256,
+                    expected_worktree_fingerprint=ctx.expected_worktree_fingerprint,
+                    expected_preserved_ignored_fingerprint=live_ignored_fp,
+                    exclude_ignored_paths=patch_paths,
+                )
+                revert_applied = True
+                reverted_fp = rev_result.reverted_worktree_fingerprint
+                preserved_ignored_fp = rev_result.preserved_ignored_fingerprint
+                rev_dump: dict[str, Any] | None = redact_value(rev_result.model_dump(mode="json"))
+            else:
+                reverted_fp = live_snap.fingerprint
+                preserved_ignored_fp = live_ignored_fp
+                rev_dump = None
+
+        if intent_event_id is None:
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.IMPLEMENTING.value,
+                "Missing revert intent event ID before retry completion.",
+            )
+        reverted_payload = PatchRevertedPayload(
+            revert_requested_event_id=intent_event_id,
+            patch_applied_event_id=ctx.patch_applied_event_id,
+            source_event_id=ctx.source_event_id,
+            source_request_id=ctx.source_request_id,
+            verification_event_id=ctx.verification_event_id,
+            patch_sha256=ctx.patch_sha256,
+            patch_bytes=ctx.patch_bytes,
+            worktree_branch=ctx.worktree_branch,
+            base_commit=ctx.base_commit,
+            reverted_worktree_fingerprint=reverted_fp,
+            preserved_ignored_fingerprint=preserved_ignored_fp,
+            worktree_ignored_policy="included",
+            clean=True,
+            requested_by=safe_requested_by,
+            reason=safe_reason,
+            summary=_trim_utf8(
+                "Applied patch reversed cleanly; ignored files preserved; main untouched.",
+                MAX_PATCH_EVENT_SUMMARY_BYTES,
+            ),
+        )
+        if orchestrator is None or store is None:
+            orchestrator, store = _create_orchestrator(settings)
+        updated_task, reverted_ev, transition_ev = orchestrator.complete_verification_retry(
+            args.task_id,
+            reverted_payload,
+            expected_state=task.state,
+            expected_retry_count=task.retry_count,
+        )
+        _emit(
+            {
+                "resumed_from_intent": already_reverted_clean,
+                "revert_requested_event_id": intent_event_id,
+                "reverted": True,
+                "revert": rev_dump,
+                "reverted_event": reverted_ev.model_dump(mode="json"),
+                "transition_event": transition_ev.model_dump(mode="json"),
+                "task": updated_task.model_dump(mode="json"),
+            },
+            as_json=args.json_output,
+        )
+        return 0
+    except (KernoError, ValueError) as exc:
+        if revert_applied and intent_event_id is not None:
+            print(
+                "Error (worktree patch was reversed cleanly to base commit "
+                f"'{base_commit}' with ignored files preserved; intent event "
+                f"'{intent_event_id}' is recorded in SQLite and retry_count was NOT "
+                f"incremented twice): {redact_text(str(exc))}",
+                file=sys.stderr,
+            )
+        elif intent_event_id is not None:
+            print(
+                f"Error (revert intent '{intent_event_id}' is recorded; re-run "
+                f"prepare-retry once the issue is resolved): {redact_text(str(exc))}",
+                file=sys.stderr,
+            )
+        else:
+            print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
+        return 1
+    finally:
+        if store is not None:
+            store.close()
+
+
 def _handle_task_verify(args: argparse.Namespace, settings: Settings) -> int:
     is_memory = str(settings.db_path) == ":memory:"
     orchestrator: Orchestrator | None = None
@@ -1103,6 +1360,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "task" and args.task_command == "apply-patch":
         return _handle_task_apply_patch(args, settings)
+
+    if args.command == "task" and args.task_command == "prepare-retry":
+        return _handle_task_prepare_retry(args, settings)
 
     if args.command == "task" and args.task_command == "verify":
         return _handle_task_verify(args, settings)

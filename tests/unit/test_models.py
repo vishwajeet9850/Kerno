@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from kerno.config import Settings
 from kerno.models import (
     MAX_PATCH_EVENT_PAYLOAD_BYTES,
+    MAX_PATCH_REVERT_PAYLOAD_BYTES,
     MAX_PATCH_STATUS_LINES_COUNT,
     MAX_RESULT_PATCH_BYTES,
     MAX_VERIFICATION_CHECKS_COUNT,
@@ -21,6 +22,8 @@ from kerno.models import (
     AgentRole,
     EventType,
     PatchAppliedPayload,
+    PatchRevertedPayload,
+    PatchRevertRequestedPayload,
     ProposedPatch,
     ResultStatus,
     ReviewFinding,
@@ -30,8 +33,11 @@ from kerno.models import (
     VerificationCheckEvidence,
     VerificationResultPayload,
     WorkflowState,
+    extract_unified_diff_paths,
     validate_agent_result_limits,
     validate_patch_applied_payload_limits,
+    validate_patch_revert_requested_payload_limits,
+    validate_patch_reverted_payload_limits,
     validate_verification_payload_limits,
 )
 
@@ -489,3 +495,57 @@ def test_patch_applied_payload_validation_and_limits() -> None:
             {**payload.model_dump(), "status_lines": ["x"] * (MAX_PATCH_STATUS_LINES_COUNT + 1)}
         )
     assert MAX_PATCH_EVENT_PAYLOAD_BYTES > 0
+
+
+def test_patch_revert_models_and_extract_paths() -> None:
+    assert EventType.PATCH_REVERT_REQUESTED.value == "workspace.patch_revert_requested"
+    assert EventType.PATCH_REVERTED.value == "workspace.patch_reverted"
+    multi_diff = (
+        "diff --git a/calc.py b/calc.py\n"
+        "--- a/calc.py\n"
+        "+++ b/calc.py\n"
+        "@@ -1 +1 @@\n-a\n+b\n"
+        "diff --git a/sub/new.txt b/sub/new.txt\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/sub/new.txt\n"
+        "@@ -0,0 +1,1 @@\n+hi\n"
+    )
+    assert extract_unified_diff_paths(multi_diff) == frozenset({"calc.py", "sub/new.txt"})
+
+    req = PatchRevertRequestedPayload(
+        patch_applied_event_id="evt_app_1",
+        source_event_id="evt_dev_1",
+        source_request_id="req_1",
+        verification_event_id="evt_ver_1",
+        patch_sha256="a" * 64,
+        patch_bytes=120,
+        worktree_branch="kerno/t-1",
+        base_commit="b" * 40,
+        expected_worktree_fingerprint="c" * 64,
+        expected_preserved_ignored_fingerprint="d" * 64,
+        reason="Verification failed",
+        summary="Intent recorded.",
+    )
+    validate_patch_revert_requested_payload_limits(req)
+    rev = PatchRevertedPayload(
+        revert_requested_event_id="evt_req_1",
+        patch_applied_event_id="evt_app_1",
+        source_event_id="evt_dev_1",
+        source_request_id="req_1",
+        verification_event_id="evt_ver_1",
+        patch_sha256="a" * 64,
+        patch_bytes=120,
+        worktree_branch="kerno/t-1",
+        base_commit="b" * 40,
+        reverted_worktree_fingerprint="e" * 64,
+        preserved_ignored_fingerprint="d" * 64,
+        reason="Verification failed",
+        summary="Patch reversed.",
+    )
+    validate_patch_reverted_payload_limits(rev)
+    with pytest.raises(ValidationError):
+        PatchRevertedPayload.model_validate({**rev.model_dump(), "clean": False})
+    with pytest.raises(ValidationError):
+        PatchRevertRequestedPayload.model_validate({**req.model_dump(), "worktree_path": "/abs"})
+    assert MAX_PATCH_REVERT_PAYLOAD_BYTES > 0

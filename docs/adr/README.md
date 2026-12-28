@@ -19,3 +19,4 @@ This directory records key architectural and engineering decisions for **Kerno**
 | [ADR-0013](./0013-deterministic-verification-engine-and-events.md) | Deterministic Verification Engine & Immutable `VERIFICATION_RECORDED` Events (Milestone 2, Slice 5) | Accepted |
 | [ADR-0014](./0014-verified-workspace-human-approval.md) | Human Approval for Verified Workspace Changes (Milestone 2, Slice 6) | Accepted |
 | [ADR-0015](./0015-developer-proposed-patch-and-explicit-apply.md) | Developer Proposed Patch & Explicit Task-Correlated Apply (Milestone 2, Slice 7, Part 1) | Accepted |
+| [ADR-0016](./0016-safe-verification-retry-patch-revert.md) | Safe Human-Invoked Verification Retry & Exact Patch Revert (Milestone 2, Slice 7, Part 2) | Accepted |

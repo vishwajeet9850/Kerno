@@ -38,6 +38,8 @@ MAX_PATCH_STATUS_LINES_TOTAL_BYTES = 8_192
 MAX_PATCH_EVENT_SUMMARY_BYTES = 1_024
 MAX_PATCH_EVENT_ACTOR_BYTES = 256
 MAX_PATCH_EVENT_PAYLOAD_BYTES = 16_384
+MAX_PATCH_REVERT_REASON_BYTES = 1_024
+MAX_PATCH_REVERT_PAYLOAD_BYTES = 16_384
 
 # Milestone 2 Slice 5 deterministic verification payload limits, in UTF-8 bytes.
 MAX_VERIFICATION_CHECKS_COUNT = 16
@@ -447,6 +449,78 @@ def validate_unified_diff(diff: str) -> None:
         raise ValueError("unified_diff must contain at least one valid hunk.")
 
 
+def extract_unified_diff_paths(diff: str) -> frozenset[str]:
+    """Validate ``diff`` and return all normalized relative POSIX paths it references."""
+    validate_unified_diff(diff)
+    paths: set[str] = set()
+    lines = diff.split("\n")
+    if diff.endswith("\n") and lines and lines[-1] == "":
+        lines.pop()
+
+    def _strip_cr(line: str) -> str:
+        return line[:-1] if line.endswith("\r") else line
+
+    idx = 0
+    total = len(lines)
+    while idx < total:
+        line = _strip_cr(lines[idx])
+        if line.startswith("diff --git "):
+            rest = line[len("diff --git ") :]
+            if rest.count(" b/") == 1:
+                left, right = rest.split(" b/", 1)
+                paths.add(left[2:])
+                paths.add(right)
+            else:
+                parts = rest.split(" ")
+                paths.add(parts[0][2:])
+                paths.add(parts[1][2:])
+            idx += 1
+            while idx < total:
+                meta = _strip_cr(lines[idx])
+                if meta.startswith("--- "):
+                    break
+                if meta.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+                    paths.add(meta.split(" ", 2)[2])
+                idx += 1
+            line = _strip_cr(lines[idx])
+
+        old_part = line[4:].split("\t", 1)[0]
+        if old_part != "/dev/null":
+            paths.add(old_part[2:] if old_part.startswith("a/") else old_part)
+        idx += 1
+        new_part = _strip_cr(lines[idx])[4:].split("\t", 1)[0]
+        if new_part != "/dev/null":
+            paths.add(new_part[2:] if new_part.startswith("b/") else new_part)
+        idx += 1
+
+        while idx < total:
+            hunk_line = _strip_cr(lines[idx])
+            if hunk_line.startswith(("diff --git ", "--- ")):
+                break
+            match = _HUNK_HEADER_RE.match(hunk_line)
+            if match is None:
+                raise ValueError(
+                    f"Unified diff line {idx + 1}: expected '@@ -old +new @@' hunk header."
+                )
+            old_rem = int(match.group(2)) if match.group(2) is not None else 1
+            new_rem = int(match.group(4)) if match.group(4) is not None else 1
+            idx += 1
+            while old_rem > 0 or new_rem > 0:
+                body = _strip_cr(lines[idx])
+                if body.startswith(" "):
+                    old_rem -= 1
+                    new_rem -= 1
+                elif body.startswith("-"):
+                    old_rem -= 1
+                elif body.startswith("+"):
+                    new_rem -= 1
+                idx += 1
+            if idx < total and _strip_cr(lines[idx]) == "\\ No newline at end of file":
+                idx += 1
+
+    return frozenset(paths)
+
+
 def validate_agent_result_limits(result: AgentResult) -> None:
     """Enforce UTF-8 byte limits on an ``AgentResult`` (including ``model_construct``)."""
     _check_text_bytes(result.summary, "summary", MAX_RESULT_SUMMARY_BYTES)
@@ -530,6 +604,8 @@ class EventType(StrEnum):
     AGENT_RESULT_RECORDED = "agent.result_recorded"
     AGENT_RESULT_REJECTED = "agent.result_rejected"
     PATCH_APPLIED = "workspace.patch_applied"
+    PATCH_REVERT_REQUESTED = "workspace.patch_revert_requested"
+    PATCH_REVERTED = "workspace.patch_reverted"
     VERIFICATION_RECORDED = "verification.recorded"
     APPROVAL_GRANTED = "human.approval_granted"
     APPROVAL_REJECTED = "human.approval_rejected"
@@ -884,6 +960,126 @@ def validate_patch_applied_payload_limits(payload: PatchAppliedPayload) -> None:
         payload.model_dump(mode="json"),
         "patch applied payload",
         MAX_PATCH_EVENT_PAYLOAD_BYTES,
+    )
+
+
+class PatchRevertRequestedPayload(BaseModel):
+    """Immutable intent event recorded before reversing an applied patch on retry."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    patch_applied_event_id: str = Field(min_length=1)
+    source_event_id: str = Field(min_length=1)
+    source_request_id: str | None = None
+    verification_event_id: str = Field(min_length=1)
+    patch_sha256: str
+    patch_bytes: int = Field(gt=0, le=MAX_RESULT_PATCH_BYTES)
+    worktree_branch: str = Field(min_length=1)
+    base_commit: str = Field(min_length=1)
+    expected_worktree_fingerprint: str
+    expected_preserved_ignored_fingerprint: str
+    worktree_ignored_policy: Literal["included"] = "included"
+    requested_by: str = Field(default="human", min_length=1)
+    reason: str = ""
+    summary: str = Field(min_length=1)
+
+    @field_validator(
+        "patch_sha256",
+        "expected_worktree_fingerprint",
+        "expected_preserved_ignored_fingerprint",
+    )
+    @classmethod
+    def _validate_hex_digest(cls, value: str) -> str:
+        if not _SHA256_LOWER_HEX_RE.match(value):
+            raise ValueError("Expected a 64-character lowercase hex SHA-256 digest.")
+        return value
+
+    @field_validator("requested_by")
+    @classmethod
+    def _validate_requested_by_bytes(cls, value: str) -> str:
+        return _check_text_bytes(value, "requested_by", MAX_PATCH_EVENT_ACTOR_BYTES)
+
+    @field_validator("reason")
+    @classmethod
+    def _validate_reason_bytes(cls, value: str) -> str:
+        return _check_text_bytes(value, "reason", MAX_PATCH_REVERT_REASON_BYTES)
+
+    @field_validator("summary")
+    @classmethod
+    def _validate_summary_bytes(cls, value: str) -> str:
+        return _check_text_bytes(value, "summary", MAX_PATCH_EVENT_SUMMARY_BYTES)
+
+
+def validate_patch_revert_requested_payload_limits(payload: PatchRevertRequestedPayload) -> None:
+    """Enforce UTF-8 byte limits on a ``PatchRevertRequestedPayload``."""
+    _check_text_bytes(payload.requested_by, "requested_by", MAX_PATCH_EVENT_ACTOR_BYTES)
+    _check_text_bytes(payload.reason, "reason", MAX_PATCH_REVERT_REASON_BYTES)
+    _check_text_bytes(payload.summary, "summary", MAX_PATCH_EVENT_SUMMARY_BYTES)
+    _check_json_bytes_bounded(
+        payload.model_dump(mode="json"),
+        "patch revert requested payload",
+        MAX_PATCH_REVERT_PAYLOAD_BYTES,
+    )
+
+
+class PatchRevertedPayload(BaseModel):
+    """Immutable completion event confirming an applied patch was reversed cleanly."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    revert_requested_event_id: str = Field(min_length=1)
+    patch_applied_event_id: str = Field(min_length=1)
+    source_event_id: str = Field(min_length=1)
+    source_request_id: str | None = None
+    verification_event_id: str = Field(min_length=1)
+    patch_sha256: str
+    patch_bytes: int = Field(gt=0, le=MAX_RESULT_PATCH_BYTES)
+    worktree_branch: str = Field(min_length=1)
+    base_commit: str = Field(min_length=1)
+    reverted_worktree_fingerprint: str
+    preserved_ignored_fingerprint: str
+    worktree_ignored_policy: Literal["included"] = "included"
+    clean: Literal[True] = True
+    requested_by: str = Field(default="human", min_length=1)
+    reason: str = ""
+    summary: str = Field(min_length=1)
+
+    @field_validator(
+        "patch_sha256",
+        "reverted_worktree_fingerprint",
+        "preserved_ignored_fingerprint",
+    )
+    @classmethod
+    def _validate_hex_digest(cls, value: str) -> str:
+        if not _SHA256_LOWER_HEX_RE.match(value):
+            raise ValueError("Expected a 64-character lowercase hex SHA-256 digest.")
+        return value
+
+    @field_validator("requested_by")
+    @classmethod
+    def _validate_requested_by_bytes(cls, value: str) -> str:
+        return _check_text_bytes(value, "requested_by", MAX_PATCH_EVENT_ACTOR_BYTES)
+
+    @field_validator("reason")
+    @classmethod
+    def _validate_reason_bytes(cls, value: str) -> str:
+        return _check_text_bytes(value, "reason", MAX_PATCH_REVERT_REASON_BYTES)
+
+    @field_validator("summary")
+    @classmethod
+    def _validate_summary_bytes(cls, value: str) -> str:
+        return _check_text_bytes(value, "summary", MAX_PATCH_EVENT_SUMMARY_BYTES)
+
+
+def validate_patch_reverted_payload_limits(payload: PatchRevertedPayload) -> None:
+    """Enforce UTF-8 byte limits on a ``PatchRevertedPayload``."""
+    _check_text_bytes(payload.requested_by, "requested_by", MAX_PATCH_EVENT_ACTOR_BYTES)
+    _check_text_bytes(payload.reason, "reason", MAX_PATCH_REVERT_REASON_BYTES)
+    _check_text_bytes(payload.summary, "summary", MAX_PATCH_EVENT_SUMMARY_BYTES)
+    _check_json_bytes_bounded(
+        payload.model_dump(mode="json"),
+        "patch reverted payload",
+        MAX_PATCH_REVERT_PAYLOAD_BYTES,
     )
 
 
