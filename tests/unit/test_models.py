@@ -274,3 +274,68 @@ def test_verification_payload_utf8_byte_bounds_and_total_limit() -> None:
     assert len(heavy_payload.model_dump_json().encode("utf-8")) > MAX_VERIFICATION_PAYLOAD_BYTES
     with pytest.raises(ValueError, match="bytes"):
         validate_verification_payload_limits(heavy_payload)
+
+
+def test_verification_payload_worktree_fingerprint_validation() -> None:
+    good_fp = "a" * 64
+    payload = VerificationResultPayload(
+        verification_id="ver-fp-ok",
+        image="kerno-test:local",
+        user="65534:65534",
+        worktree_branch="kerno/t-1",
+        head_commit="b" * 40,
+        worktree_fingerprint=good_fp,
+        worktree_ignored_policy="included",
+        passed=True,
+        timed_out=False,
+        total_duration_seconds=0.1,
+        checks=[_make_check_evidence()],
+        summary="Passed with fingerprint.",
+    )
+    assert payload.worktree_fingerprint == good_fp
+    assert payload.worktree_ignored_policy == "included"
+
+    # Uppercase or wrong-length SHA-256 rejected.
+    for bad_fp in ("A" * 64, "a" * 63, "z" * 64):
+        with pytest.raises(ValidationError):
+            VerificationResultPayload(
+                verification_id="ver-fp-bad",
+                image="kerno-test:local",
+                user="65534:65534",
+                worktree_branch="kerno/t-1",
+                worktree_fingerprint=bad_fp,
+                worktree_ignored_policy="included",
+                passed=True,
+                timed_out=False,
+                total_duration_seconds=0.1,
+                checks=[_make_check_evidence()],
+                summary="Bad fp.",
+            )
+
+    # Half-populated fingerprint / ignored_policy rejected.
+    with pytest.raises(ValidationError, match="both be set"):
+        VerificationResultPayload(
+            verification_id="ver-fp-half-1",
+            image="kerno-test:local",
+            user="65534:65534",
+            worktree_branch="kerno/t-1",
+            worktree_fingerprint=good_fp,
+            passed=True,
+            timed_out=False,
+            total_duration_seconds=0.1,
+            checks=[_make_check_evidence()],
+            summary="Missing policy.",
+        )
+    with pytest.raises(ValidationError, match="both be set"):
+        VerificationResultPayload(
+            verification_id="ver-fp-half-2",
+            image="kerno-test:local",
+            user="65534:65534",
+            worktree_branch="kerno/t-1",
+            worktree_ignored_policy="included",
+            passed=True,
+            timed_out=False,
+            total_duration_seconds=0.1,
+            checks=[_make_check_evidence()],
+            summary="Missing fingerprint.",
+        )

@@ -42,7 +42,7 @@ from kerno.models import (
     validate_verification_payload_limits,
 )
 from kerno.security import redact_text
-from kerno.workspace import GitWorktreeManager
+from kerno.workspace import WORKTREE_IGNORED_POLICY, GitWorktreeManager
 
 MAX_VERIFY_OUTPUT_BYTES = 65_536
 DEFAULT_VERIFY_TIMEOUT_SECONDS = 120.0
@@ -345,6 +345,8 @@ class VerificationSuiteResult(BaseModel):
     worktree_path: str = Field(min_length=1)
     branch: str = Field(min_length=1)
     head_commit: str | None = None
+    worktree_fingerprint: str | None = None
+    worktree_ignored_policy: Literal["included"] | None = None
     image: str = Field(min_length=1)
     user: str = Field(min_length=3)
     passed: bool
@@ -414,6 +416,8 @@ class VerificationSuiteResult(BaseModel):
                 user=self.user,
                 worktree_branch=self.branch,
                 head_commit=self.head_commit,
+                worktree_fingerprint=self.worktree_fingerprint,
+                worktree_ignored_policy=self.worktree_ignored_policy,
                 passed=self.passed,
                 timed_out=self.timed_out,
                 total_duration_seconds=self.duration_seconds,
@@ -727,7 +731,8 @@ class DockerVerifier:
                 task_id, operation="workspace verify"
             )
         )
-        head_commit = self._worktree_manager.status(safe_id).head_commit_sha
+        snapshot_before = self._worktree_manager.snapshot(safe_id)
+        head_commit = snapshot_before.head_commit_sha
         _validate_bind_source_path(resolved_wt)
         env = _build_minimal_docker_env()
         self._ensure_local_image(config.image, env=env, timeout_seconds=config.timeout_seconds)
@@ -833,12 +838,26 @@ class DockerVerifier:
                 f"{checks_timed_out} timed out, {checks_skipped} skipped)."
             )
 
+        snapshot_after = self._worktree_manager.snapshot(safe_id)
+        if (
+            snapshot_after.branch != snapshot_before.branch
+            or snapshot_after.head_commit_sha != snapshot_before.head_commit_sha
+            or snapshot_after.fingerprint != snapshot_before.fingerprint
+            or snapshot_after.ignored_policy != snapshot_before.ignored_policy
+        ):
+            raise WorkspaceError(
+                f"Task worktree for '{safe_id}' changed while verification was running; "
+                "refusing to return verification result."
+            )
+
         return VerificationSuiteResult(
             task_id=safe_id,
             repo_root=str(repo_root),
             worktree_path=str(resolved_wt),
             branch=current_branch,
             head_commit=head_commit,
+            worktree_fingerprint=snapshot_before.fingerprint,
+            worktree_ignored_policy=WORKTREE_IGNORED_POLICY,
             image=config.image,
             user=config.user,
             passed=overall_passed,

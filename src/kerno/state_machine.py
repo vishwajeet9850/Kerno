@@ -40,6 +40,7 @@ ALLOWED_TRANSITIONS: dict[WorkflowState, frozenset[WorkflowState]] = {
         {
             WorkflowState.IMPLEMENTING,
             WorkflowState.PLANNING,
+            WorkflowState.COMPLETED,
             WorkflowState.CANCELLED,
         }
     ),
@@ -61,6 +62,7 @@ ALLOWED_TRANSITIONS: dict[WorkflowState, frozenset[WorkflowState]] = {
     ),
     WorkflowState.VERIFYING: frozenset(
         {
+            WorkflowState.AWAITING_APPROVAL,
             WorkflowState.COMPLETED,
             WorkflowState.IMPLEMENTING,
             WorkflowState.FAILED,
@@ -91,7 +93,13 @@ class WorkflowStateMachine:
             return False
         return not ((from_state, to_state) in RETRY_TRANSITIONS and retry_count >= max_retries)
 
-    def validate_transition(self, task: TaskRecord, to_state: WorkflowState) -> int:
+    def validate_transition(
+        self,
+        task: TaskRecord,
+        to_state: WorkflowState,
+        *,
+        consumes_retry: bool = False,
+    ) -> int:
         """Validate ``task.state`` -> ``to_state`` and return the resulting ``retry_count``.
 
         Raises:
@@ -111,7 +119,7 @@ class WorkflowStateMachine:
                 to_state.value,
                 f"Permitted next states from {task.state.value}: [{allowed}].",
             )
-        if (task.state, to_state) in RETRY_TRANSITIONS:
+        if (task.state, to_state) in RETRY_TRANSITIONS or consumes_retry:
             if task.retry_count >= task.max_retries:
                 raise RetryLimitExceededError(
                     task.task_id,

@@ -114,3 +114,27 @@ def test_retry_increments_and_enforces_ceiling(retry_source: WorkflowState) -> N
         )
     assert exc_info.value.retry_count == 2
     assert exc_info.value.max_retries == 2
+
+
+def test_verified_approval_transitions_and_consumes_retry_flag() -> None:
+    sm = WorkflowStateMachine()
+    assert (
+        sm.validate_transition(_task(WorkflowState.VERIFYING), WorkflowState.AWAITING_APPROVAL) == 0
+    )
+    assert (
+        sm.validate_transition(_task(WorkflowState.AWAITING_APPROVAL), WorkflowState.COMPLETED) == 0
+    )
+    assert (
+        sm.validate_transition(
+            _task(WorkflowState.AWAITING_APPROVAL, retry_count=1, max_retries=2),
+            WorkflowState.IMPLEMENTING,
+            consumes_retry=True,
+        )
+        == 2
+    )
+    with pytest.raises(RetryLimitExceededError):
+        sm.validate_transition(
+            _task(WorkflowState.AWAITING_APPROVAL, retry_count=2, max_retries=2),
+            WorkflowState.IMPLEMENTING,
+            consumes_retry=True,
+        )

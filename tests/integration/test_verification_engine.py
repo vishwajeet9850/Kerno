@@ -222,6 +222,9 @@ def test_task_verify_full_suite_pass_persistence_and_restart(
     suite = VerificationSuiteResult.model_validate(out["verification"])
     assert suite.passed is True
     assert suite.head_commit == base_sha
+    assert suite.worktree_fingerprint is not None
+    assert len(suite.worktree_fingerprint) == 64
+    assert suite.worktree_ignored_policy == "included"
     assert [c.check for c in suite.checks] == [
         VerificationCheck.PYTEST,
         VerificationCheck.RUFF_CHECK,
@@ -267,6 +270,8 @@ def test_task_verify_full_suite_pass_persistence_and_restart(
         assert history[-1].event_type == EventType.VERIFICATION_RECORDED
         payload = VerificationResultPayload.model_validate(history[-1].payload)
         assert payload.passed is True
+        assert payload.worktree_fingerprint == suite.worktree_fingerprint
+        assert payload.worktree_ignored_policy == "included"
         assert orch.check_task_integrity("ve-pass").healthy is True
     finally:
         reopened.close()

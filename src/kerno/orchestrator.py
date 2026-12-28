@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import Mapping
 from typing import Any
@@ -87,6 +88,20 @@ _APPROVAL_TARGETS: frozenset[WorkflowState] = frozenset(
 )
 
 VERIFICATION_ACTOR = "verifier:docker"
+VERIFIED_APPROVAL_SCOPE = "verified_workspace_changes"
+_WORKTREE_IGNORED_POLICY_INCLUDED = "included"
+_SHA256_LOWER_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_AGENT_ACTOR_PREFIXES = (
+    AgentRole.ORCHESTRATOR.value,
+    AgentRole.ARCHITECT.value,
+    AgentRole.DEVELOPER.value,
+    AgentRole.REVIEWER.value,
+    AgentRole.VERIFIER.value,
+    "mock:",
+    "gemini:",
+    "openai:",
+    "anthropic:",
+)
 
 
 class Orchestrator:
@@ -390,7 +405,7 @@ class Orchestrator:
                     )
                 elif event.event_type == EventType.APPROVAL_GRANTED and (
                     event.from_state != WorkflowState.AWAITING_APPROVAL
-                    or event.to_state not in _APPROVAL_TARGETS
+                    or event.to_state not in (*_APPROVAL_TARGETS, WorkflowState.COMPLETED)
                 ):
                     issues.append(
                         IntegrityIssue(
@@ -398,9 +413,9 @@ class Orchestrator:
                             field="state",
                             message=(
                                 "human.approval_granted must transition from AWAITING_APPROVAL "
-                                "to IMPLEMENTING or PLANNING."
+                                "to IMPLEMENTING, PLANNING, or COMPLETED."
                             ),
-                            expected="AWAITING_APPROVAL -> [IMPLEMENTING, PLANNING]",
+                            expected="AWAITING_APPROVAL -> [COMPLETED, IMPLEMENTING, PLANNING]",
                             actual=(
                                 f"{event.from_state.value if event.from_state else None} -> "
                                 f"{event.to_state.value}"
@@ -409,9 +424,42 @@ class Orchestrator:
                             sequence_id=event.sequence_id,
                         )
                     )
+                elif (
+                    event.event_type == EventType.APPROVAL_GRANTED
+                    and event.to_state == WorkflowState.COMPLETED
+                    and (
+                        event.payload.get("approval_scope") != VERIFIED_APPROVAL_SCOPE
+                        or not isinstance(event.payload.get("verification_event_id"), str)
+                        or not event.payload.get("verification_event_id")
+                        or not isinstance(event.payload.get("worktree_fingerprint"), str)
+                        or not _SHA256_LOWER_HEX_RE.match(event.payload["worktree_fingerprint"])
+                        or event.payload.get("worktree_ignored_policy")
+                        != _WORKTREE_IGNORED_POLICY_INCLUDED
+                    )
+                ):
+                    issues.append(
+                        IntegrityIssue(
+                            code="invalid_transition_in_history",
+                            field="payload",
+                            message=(
+                                "human.approval_granted to COMPLETED must carry "
+                                f"approval_scope='{VERIFIED_APPROVAL_SCOPE}', a non-empty "
+                                "verification_event_id, a valid SHA-256 worktree_fingerprint, "
+                                "and worktree_ignored_policy="
+                                f"'{_WORKTREE_IGNORED_POLICY_INCLUDED}'."
+                            ),
+                            event_id=event.event_id,
+                            sequence_id=event.sequence_id,
+                        )
+                    )
                 elif event.event_type == EventType.APPROVAL_REJECTED and (
                     event.from_state != WorkflowState.AWAITING_APPROVAL
-                    or event.to_state not in {WorkflowState.PLANNING, WorkflowState.CANCELLED}
+                    or event.to_state
+                    not in {
+                        WorkflowState.PLANNING,
+                        WorkflowState.CANCELLED,
+                        WorkflowState.IMPLEMENTING,
+                    }
                 ):
                     issues.append(
                         IntegrityIssue(
@@ -419,12 +467,29 @@ class Orchestrator:
                             field="state",
                             message=(
                                 "human.approval_rejected must transition from AWAITING_APPROVAL "
-                                "to PLANNING or CANCELLED."
+                                "to PLANNING, CANCELLED, or IMPLEMENTING."
                             ),
-                            expected="AWAITING_APPROVAL -> [CANCELLED, PLANNING]",
+                            expected="AWAITING_APPROVAL -> [CANCELLED, IMPLEMENTING, PLANNING]",
                             actual=(
                                 f"{event.from_state.value if event.from_state else None} -> "
                                 f"{event.to_state.value}"
+                            ),
+                            event_id=event.event_id,
+                            sequence_id=event.sequence_id,
+                        )
+                    )
+                elif (
+                    event.event_type == EventType.APPROVAL_REJECTED
+                    and event.to_state == WorkflowState.IMPLEMENTING
+                    and event.payload.get("approval_scope") != VERIFIED_APPROVAL_SCOPE
+                ):
+                    issues.append(
+                        IntegrityIssue(
+                            code="invalid_transition_in_history",
+                            field="payload",
+                            message=(
+                                "human.approval_rejected to IMPLEMENTING must carry "
+                                f"approval_scope='{VERIFIED_APPROVAL_SCOPE}'."
                             ),
                             event_id=event.event_id,
                             sequence_id=event.sequence_id,
@@ -445,9 +510,13 @@ class Orchestrator:
                             sequence_id=event.sequence_id,
                         )
                     )
-                if (
-                    event.from_state is not None
-                    and (event.from_state, event.to_state) in RETRY_TRANSITIONS
+                if event.from_state is not None and (
+                    (event.from_state, event.to_state) in RETRY_TRANSITIONS
+                    or (
+                        event.event_type == EventType.APPROVAL_REJECTED
+                        and event.from_state == WorkflowState.AWAITING_APPROVAL
+                        and event.to_state == WorkflowState.IMPLEMENTING
+                    )
                 ):
                     derived_retry_count += 1
                 if "retry_count" in event.payload and event.payload["retry_count"] is not None:
@@ -738,6 +807,36 @@ class Orchestrator:
     ) -> TaskRecord:
         """Validate and atomically execute a deterministic state transition with CAS."""
         task = self.get_task(task_id)
+        if payload and payload.get("approval_scope") == VERIFIED_APPROVAL_SCOPE:
+            raise InvalidStateTransitionError(
+                task.state.value,
+                to_state.value,
+                "Verified workspace approval events must be created via "
+                "request_verified_approval, approve_verified_changes, or reject_verified_changes.",
+            )
+        if task.state == WorkflowState.AWAITING_APPROVAL:
+            if to_state == WorkflowState.COMPLETED:
+                raise InvalidStateTransitionError(
+                    task.state.value,
+                    to_state.value,
+                    "Exiting AWAITING_APPROVAL to COMPLETED requires "
+                    "approve_verified_changes() with passing verification evidence.",
+                )
+            if to_state == WorkflowState.IMPLEMENTING and event_type == EventType.APPROVAL_REJECTED:
+                raise InvalidStateTransitionError(
+                    task.state.value,
+                    to_state.value,
+                    "Rejecting verified changes to IMPLEMENTING requires "
+                    "reject_verified_changes(return_to_implementing=True).",
+                )
+            if self._is_verified_approval_pause(task_id):
+                raise InvalidStateTransitionError(
+                    task.state.value,
+                    to_state.value,
+                    "Task is paused for verified workspace approval; use "
+                    "approve_verified_changes() or reject_verified_changes().",
+                )
+
         auth_result: AuthorizationResult | None = None
         if task.state == WorkflowState.AWAITING_APPROVAL:
             auth_result = self._authorize_approval(
@@ -837,6 +936,485 @@ class Orchestrator:
             event_type=EventType.APPROVAL_REJECTED,
             approval_token=approval_token,
         )
+
+    def _is_verified_approval_pause(self, task_id: str) -> bool:
+        """Return True if the latest transition into AWAITING_APPROVAL is verified-scoped."""
+        history = self.get_history(task_id)
+        transition_types = {
+            EventType.STATE_TRANSITIONED,
+            EventType.APPROVAL_GRANTED,
+            EventType.APPROVAL_REJECTED,
+            EventType.TASK_FAILED,
+        }
+        for ev in reversed(history):
+            if ev.event_type in transition_types and ev.to_state == WorkflowState.AWAITING_APPROVAL:
+                return (
+                    ev.event_type == EventType.STATE_TRANSITIONED
+                    and ev.from_state == WorkflowState.VERIFYING
+                    and ev.payload.get("approval_scope") == VERIFIED_APPROVAL_SCOPE
+                )
+        return False
+
+    def _validate_non_agent_requester(self, actor: str, from_state: WorkflowState) -> None:
+        normalized = actor.strip().lower()
+        if not normalized or any(
+            (
+                normalized.startswith(prefix)
+                if prefix.endswith(":")
+                else (normalized == prefix or normalized.startswith(f"{prefix}:"))
+            )
+            for prefix in _AGENT_ACTOR_PREFIXES
+        ):
+            raise InvalidStateTransitionError(
+                from_state.value,
+                WorkflowState.AWAITING_APPROVAL.value,
+                f"Agent/LLM actor '{redact_text(actor)}' cannot request verified approval.",
+            )
+
+    def _validate_live_worktree_matches(
+        self,
+        *,
+        parsed: VerificationResultPayload,
+        from_state: WorkflowState,
+        to_state: WorkflowState,
+        live_branch: str,
+        live_head_commit: str,
+        live_worktree_fingerprint: str,
+    ) -> None:
+        if not live_branch or not live_head_commit or not live_worktree_fingerprint:
+            raise InvalidStateTransitionError(
+                from_state.value,
+                to_state.value,
+                "Live worktree branch, HEAD commit, and snapshot fingerprint are required to "
+                "confirm verification freshness.",
+            )
+        if not _SHA256_LOWER_HEX_RE.match(live_worktree_fingerprint):
+            raise InvalidStateTransitionError(
+                from_state.value,
+                to_state.value,
+                "Live worktree snapshot fingerprint must be a 64-character lowercase hex SHA-256.",
+            )
+        if parsed.head_commit is None:
+            raise InvalidStateTransitionError(
+                from_state.value,
+                to_state.value,
+                "Verification record is missing head_commit; re-run verification before "
+                "requesting or granting approval.",
+            )
+        if (
+            parsed.worktree_fingerprint is None
+            or parsed.worktree_ignored_policy != _WORKTREE_IGNORED_POLICY_INCLUDED
+        ):
+            raise InvalidStateTransitionError(
+                from_state.value,
+                to_state.value,
+                "Verification record is missing worktree_fingerprint (or uses an unsupported "
+                "ignored-file policy); re-run verification before requesting or granting approval.",
+            )
+        if live_branch != parsed.worktree_branch:
+            raise InvalidStateTransitionError(
+                from_state.value,
+                to_state.value,
+                f"Worktree branch '{live_branch}' does not match verified branch "
+                f"'{parsed.worktree_branch}' (stale verification).",
+            )
+        if live_head_commit != parsed.head_commit:
+            raise InvalidStateTransitionError(
+                from_state.value,
+                to_state.value,
+                f"Worktree HEAD '{live_head_commit}' does not match verified HEAD "
+                f"'{parsed.head_commit}' (stale verification).",
+            )
+        if live_worktree_fingerprint != parsed.worktree_fingerprint:
+            raise InvalidStateTransitionError(
+                from_state.value,
+                to_state.value,
+                f"Worktree content/state fingerprint '{live_worktree_fingerprint}' does not match "
+                f"verified fingerprint '{parsed.worktree_fingerprint}' (stale verification).",
+            )
+
+    def _validate_passing_verification_in_episode(
+        self,
+        episode_events: list[TaskEvent],
+        *,
+        from_state: WorkflowState,
+        to_state: WorkflowState,
+        expected_event_id: str | None = None,
+        live_branch: str,
+        live_head_commit: str,
+        live_worktree_fingerprint: str,
+    ) -> tuple[TaskEvent, VerificationResultPayload]:
+        verifications = [
+            ev for ev in episode_events if ev.event_type == EventType.VERIFICATION_RECORDED
+        ]
+        if not verifications:
+            raise InvalidStateTransitionError(
+                from_state.value,
+                to_state.value,
+                "No recorded verification event exists for the current VERIFYING episode.",
+            )
+        latest = verifications[-1]
+        if expected_event_id is not None and latest.event_id != expected_event_id:
+            raise InvalidStateTransitionError(
+                from_state.value,
+                to_state.value,
+                f"Verification event '{expected_event_id}' is stale or does not match the latest "
+                f"recorded verification '{latest.event_id}'.",
+            )
+        if (
+            latest.actor != VERIFICATION_ACTOR
+            or latest.from_state != WorkflowState.VERIFYING
+            or latest.to_state != WorkflowState.VERIFYING
+        ):
+            raise InvalidStateTransitionError(
+                from_state.value,
+                to_state.value,
+                f"Verification event '{latest.event_id}' has invalid actor or state metadata.",
+            )
+        try:
+            parsed = VerificationResultPayload.model_validate(latest.payload)
+            validate_verification_payload_limits(parsed)
+        except (ValidationError, ValueError) as exc:
+            detail = format_validation_error(exc) if isinstance(exc, ValidationError) else str(exc)
+            raise InvalidStateTransitionError(
+                from_state.value,
+                to_state.value,
+                f"Latest verification event '{latest.event_id}' payload is invalid: {detail}",
+            ) from exc
+
+        if parsed.timed_out or not parsed.passed:
+            raise InvalidStateTransitionError(
+                from_state.value,
+                to_state.value,
+                f"Latest verification event '{latest.event_id}' did not pass "
+                f"(passed={parsed.passed}, timed_out={parsed.timed_out}).",
+            )
+
+        self._validate_live_worktree_matches(
+            parsed=parsed,
+            from_state=from_state,
+            to_state=to_state,
+            live_branch=live_branch,
+            live_head_commit=live_head_commit,
+            live_worktree_fingerprint=live_worktree_fingerprint,
+        )
+        return latest, parsed
+
+    def _find_current_verified_approval_context(
+        self,
+        history: list[TaskEvent],
+        *,
+        target_state: WorkflowState,
+    ) -> tuple[TaskEvent, list[TaskEvent]]:
+        transition_types = {
+            EventType.STATE_TRANSITIONED,
+            EventType.APPROVAL_GRANTED,
+            EventType.APPROVAL_REJECTED,
+            EventType.TASK_FAILED,
+        }
+        awaiting_idx: int | None = None
+        for idx in range(len(history) - 1, -1, -1):
+            ev = history[idx]
+            if ev.event_type in transition_types and ev.to_state == WorkflowState.AWAITING_APPROVAL:
+                awaiting_idx = idx
+                break
+        if awaiting_idx is None:
+            raise InvalidStateTransitionError(
+                WorkflowState.AWAITING_APPROVAL.value,
+                target_state.value,
+                "Could not locate transition into AWAITING_APPROVAL.",
+            )
+        awaiting_ev = history[awaiting_idx]
+        if (
+            awaiting_ev.event_type != EventType.STATE_TRANSITIONED
+            or awaiting_ev.from_state != WorkflowState.VERIFYING
+            or awaiting_ev.payload.get("approval_scope") != VERIFIED_APPROVAL_SCOPE
+            or not isinstance(awaiting_ev.payload.get("verification_event_id"), str)
+            or not awaiting_ev.payload.get("verification_event_id")
+        ):
+            raise InvalidStateTransitionError(
+                WorkflowState.AWAITING_APPROVAL.value,
+                target_state.value,
+                "Current AWAITING_APPROVAL pause is not a verified workspace approval request "
+                "(use request_verified_approval() after passing verification).",
+            )
+        verifying_entry_idx: int | None = None
+        for idx in range(awaiting_idx - 1, -1, -1):
+            ev = history[idx]
+            if ev.event_type in transition_types and ev.to_state == WorkflowState.VERIFYING:
+                verifying_entry_idx = idx
+                break
+        if verifying_entry_idx is None:
+            raise InvalidStateTransitionError(
+                WorkflowState.AWAITING_APPROVAL.value,
+                target_state.value,
+                "Could not locate the preceding VERIFYING episode in event history.",
+            )
+        return awaiting_ev, history[verifying_entry_idx + 1 : awaiting_idx]
+
+    def request_verified_approval(
+        self,
+        task_id: str,
+        *,
+        verification_event_id: str | None = None,
+        actor: str = AgentRole.HUMAN.value,
+        reason: str = "",
+        live_branch: str,
+        live_head_commit: str,
+        live_worktree_fingerprint: str,
+    ) -> TaskRecord:
+        """Pause a verified task in ``VERIFYING -> AWAITING_APPROVAL`` for human sign-off."""
+        task = self.get_task(task_id)
+        if task.state != WorkflowState.VERIFYING:
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.AWAITING_APPROVAL.value,
+                "Verified approval can only be requested while task is in VERIFYING state.",
+            )
+        self._validate_non_agent_requester(actor, task.state)
+
+        history = self.get_history(task_id)
+        transition_types = {
+            EventType.STATE_TRANSITIONED,
+            EventType.APPROVAL_GRANTED,
+            EventType.APPROVAL_REJECTED,
+            EventType.TASK_FAILED,
+        }
+        verifying_entry_idx: int | None = None
+        for idx in range(len(history) - 1, -1, -1):
+            ev = history[idx]
+            if ev.event_type in transition_types and ev.to_state == WorkflowState.VERIFYING:
+                verifying_entry_idx = idx
+                break
+        episode_events = (
+            history[verifying_entry_idx + 1 :] if verifying_entry_idx is not None else []
+        )
+        ver_event, ver_payload = self._validate_passing_verification_in_episode(
+            episode_events,
+            from_state=task.state,
+            to_state=WorkflowState.AWAITING_APPROVAL,
+            expected_event_id=verification_event_id,
+            live_branch=live_branch,
+            live_head_commit=live_head_commit,
+            live_worktree_fingerprint=live_worktree_fingerprint,
+        )
+
+        next_retry_count = self._state_machine.validate_transition(
+            task, WorkflowState.AWAITING_APPROVAL
+        )
+        now = utc_now()
+        event_payload: dict[str, Any] = redact_value(
+            {
+                "approval_scope": VERIFIED_APPROVAL_SCOPE,
+                "verification_event_id": ver_event.event_id,
+                "verification_id": ver_payload.verification_id,
+                "verification_passed": True,
+                "worktree_branch": ver_payload.worktree_branch,
+                "head_commit": ver_payload.head_commit,
+                "worktree_fingerprint": ver_payload.worktree_fingerprint,
+                "worktree_ignored_policy": ver_payload.worktree_ignored_policy,
+                "reason": reason or "Verified workspace changes awaiting human approval",
+                "retry_count": next_retry_count,
+            }
+        )
+        event = TaskEvent(
+            event_id=self._new_event_id(),
+            task_id=task_id,
+            event_type=EventType.STATE_TRANSITIONED,
+            from_state=task.state,
+            to_state=WorkflowState.AWAITING_APPROVAL,
+            actor=redact_text(actor),
+            payload=event_payload,
+            created_at=now,
+        )
+        persisted_task, _ = self._store.transition_task_and_append_events(
+            task_id,
+            expected_state=task.state,
+            expected_retry_count=task.retry_count,
+            to_state=WorkflowState.AWAITING_APPROVAL,
+            new_retry_count=next_retry_count,
+            updated_at=now,
+            events=[event],
+        )
+        return persisted_task
+
+    def approve_verified_changes(
+        self,
+        task_id: str,
+        *,
+        verification_event_id: str | None = None,
+        actor: str = AgentRole.HUMAN.value,
+        reason: str = "",
+        approval_token: str | None = None,
+        live_branch: str,
+        live_head_commit: str,
+        live_worktree_fingerprint: str,
+    ) -> TaskRecord:
+        """Explicitly approve verified workspace changes (``AWAITING_APPROVAL -> COMPLETED``).
+
+        Never merges, pushes, removes worktrees, or runs destructive commands.
+        """
+        task = self.get_task(task_id)
+        if task.state != WorkflowState.AWAITING_APPROVAL:
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.COMPLETED.value,
+                "Verified workspace approval requires task to be in AWAITING_APPROVAL state.",
+            )
+        auth_result = self._authorize_approval(
+            task=task,
+            claimed_actor=actor,
+            target_state=WorkflowState.COMPLETED,
+            approval_token=approval_token,
+        )
+        history = self.get_history(task_id)
+        awaiting_ev, episode_events = self._find_current_verified_approval_context(
+            history, target_state=WorkflowState.COMPLETED
+        )
+        pinned_event_id = awaiting_ev.payload["verification_event_id"]
+        if verification_event_id is not None and verification_event_id != pinned_event_id:
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.COMPLETED.value,
+                f"Verification event '{verification_event_id}' does not match pinned approval "
+                f"request verification '{pinned_event_id}'.",
+            )
+        ver_event, ver_payload = self._validate_passing_verification_in_episode(
+            episode_events,
+            from_state=task.state,
+            to_state=WorkflowState.COMPLETED,
+            expected_event_id=pinned_event_id,
+            live_branch=live_branch,
+            live_head_commit=live_head_commit,
+            live_worktree_fingerprint=live_worktree_fingerprint,
+        )
+        if (
+            awaiting_ev.payload.get("worktree_branch") != ver_payload.worktree_branch
+            or awaiting_ev.payload.get("head_commit") != ver_payload.head_commit
+            or awaiting_ev.payload.get("worktree_fingerprint") != ver_payload.worktree_fingerprint
+            or awaiting_ev.payload.get("worktree_ignored_policy")
+            != ver_payload.worktree_ignored_policy
+        ):
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.COMPLETED.value,
+                "Pinned approval request worktree metadata does not match the verified record "
+                "(stale verification).",
+            )
+
+        next_retry_count = self._state_machine.validate_transition(task, WorkflowState.COMPLETED)
+        now = utc_now()
+        event_payload: dict[str, Any] = redact_value(
+            {
+                "approval_scope": VERIFIED_APPROVAL_SCOPE,
+                "verification_event_id": ver_event.event_id,
+                "verification_id": ver_payload.verification_id,
+                "worktree_branch": ver_payload.worktree_branch,
+                "head_commit": ver_payload.head_commit,
+                "worktree_fingerprint": ver_payload.worktree_fingerprint,
+                "worktree_ignored_policy": ver_payload.worktree_ignored_policy,
+                "principal_id": auth_result.principal_id,
+                "auth_method": auth_result.auth_method,
+                "reason": reason or "Human approved verified workspace changes",
+                "retry_count": next_retry_count,
+            }
+        )
+        event = TaskEvent(
+            event_id=self._new_event_id(),
+            task_id=task_id,
+            event_type=EventType.APPROVAL_GRANTED,
+            from_state=task.state,
+            to_state=WorkflowState.COMPLETED,
+            actor=redact_text(actor),
+            payload=event_payload,
+            created_at=now,
+        )
+        persisted_task, _ = self._store.transition_task_and_append_events(
+            task_id,
+            expected_state=task.state,
+            expected_retry_count=task.retry_count,
+            to_state=WorkflowState.COMPLETED,
+            new_retry_count=next_retry_count,
+            updated_at=now,
+            events=[event],
+        )
+        return persisted_task
+
+    def reject_verified_changes(
+        self,
+        task_id: str,
+        *,
+        actor: str = AgentRole.HUMAN.value,
+        reason: str = "",
+        return_to_implementing: bool = False,
+        approval_token: str | None = None,
+    ) -> TaskRecord:
+        """Explicitly reject verified workspace changes without touching worktree or main.
+
+        Transitions ``AWAITING_APPROVAL -> CANCELLED`` (retry count unchanged) or, when
+        ``return_to_implementing=True``, ``AWAITING_APPROVAL -> IMPLEMENTING`` consuming
+        one retry subject to ``max_retries``.
+        """
+        target_state = (
+            WorkflowState.IMPLEMENTING if return_to_implementing else WorkflowState.CANCELLED
+        )
+        task = self.get_task(task_id)
+        if task.state != WorkflowState.AWAITING_APPROVAL:
+            raise InvalidStateTransitionError(
+                task.state.value,
+                target_state.value,
+                "Verified workspace rejection requires task to be in AWAITING_APPROVAL state.",
+            )
+        auth_result = self._authorize_approval(
+            task=task,
+            claimed_actor=actor,
+            target_state=target_state,
+            approval_token=approval_token,
+        )
+        history = self.get_history(task_id)
+        awaiting_ev, _episode_events = self._find_current_verified_approval_context(
+            history, target_state=target_state
+        )
+
+        next_retry_count = self._state_machine.validate_transition(
+            task,
+            target_state,
+            consumes_retry=return_to_implementing,
+        )
+        now = utc_now()
+        event_payload: dict[str, Any] = redact_value(
+            {
+                "approval_scope": VERIFIED_APPROVAL_SCOPE,
+                "verification_event_id": awaiting_ev.payload["verification_event_id"],
+                "verification_id": awaiting_ev.payload.get("verification_id"),
+                "worktree_branch": awaiting_ev.payload.get("worktree_branch"),
+                "head_commit": awaiting_ev.payload.get("head_commit"),
+                "principal_id": auth_result.principal_id,
+                "auth_method": auth_result.auth_method,
+                "reason": reason or "Human rejected verified workspace changes",
+                "retry_count": next_retry_count,
+            }
+        )
+        event = TaskEvent(
+            event_id=self._new_event_id(),
+            task_id=task_id,
+            event_type=EventType.APPROVAL_REJECTED,
+            from_state=task.state,
+            to_state=target_state,
+            actor=redact_text(actor),
+            payload=event_payload,
+            created_at=now,
+        )
+        persisted_task, _ = self._store.transition_task_and_append_events(
+            task_id,
+            expected_state=task.state,
+            expected_retry_count=task.retry_count,
+            to_state=target_state,
+            new_retry_count=next_retry_count,
+            updated_at=now,
+            events=[event],
+        )
+        return persisted_task
 
     def record_agent_result(
         self,
