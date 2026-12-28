@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import re
 from datetime import UTC, datetime
@@ -28,6 +30,14 @@ MAX_FINDING_MESSAGE_BYTES = 2_048
 MAX_FINDING_EVIDENCE_BYTES = 4_096
 MAX_RESULT_FINDINGS_TOTAL_BYTES = 32_768
 MAX_RESULT_METADATA_BYTES = 8_192
+# Milestone 2 Slice 7 bounded Developer patch limits (strictly <= workspace MAX_PATCH_BYTES).
+MAX_RESULT_PATCH_BYTES = 65_536
+MAX_PATCH_STATUS_LINES_COUNT = 256
+MAX_PATCH_STATUS_LINE_BYTES = 1_024
+MAX_PATCH_STATUS_LINES_TOTAL_BYTES = 8_192
+MAX_PATCH_EVENT_SUMMARY_BYTES = 1_024
+MAX_PATCH_EVENT_ACTOR_BYTES = 256
+MAX_PATCH_EVENT_PAYLOAD_BYTES = 16_384
 
 # Milestone 2 Slice 5 deterministic verification payload limits, in UTF-8 bytes.
 MAX_VERIFICATION_CHECKS_COUNT = 16
@@ -36,6 +46,11 @@ MAX_VERIFICATION_SUMMARY_BYTES = 2_048
 MAX_VERIFICATION_MESSAGE_BYTES = 1_024
 MAX_VERIFICATION_PAYLOAD_BYTES = 32_768
 _SHA256_LOWER_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$")
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+_DIFF_MODE_LINE_RE = re.compile(r"^(?:old mode|new mode|new file mode|deleted file mode) [0-7]{6}$")
+_DIFF_INDEX_LINE_RE = re.compile(r"^index [0-9a-fA-F]+\.\.[0-9a-fA-F]+(?: [0-7]{6})?$")
+_DIFF_SIMILARITY_RE = re.compile(r"^(?:similarity|dissimilarity) index \d{1,3}%$")
 
 
 def _utf8_byte_len(text: str) -> int:
@@ -226,6 +241,212 @@ def validate_provider_request_limits(request: ProviderRequest) -> None:
     _check_json_bytes(request.metadata, "metadata", MAX_REQUEST_METADATA_BYTES)
 
 
+def _compute_utf8_sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _validate_diff_rel_path(rel_path: str, *, line_no: int, label: str) -> None:
+    if not rel_path:
+        raise ValueError(f"Unified diff line {line_no}: empty {label} path.")
+    if rel_path.startswith(('"', "'")):
+        raise ValueError(f"Unified diff line {line_no}: quoted {label} path is not allowed.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in rel_path):
+        raise ValueError(
+            f"Unified diff line {line_no}: control character in {label} path is not allowed."
+        )
+    if rel_path.startswith(("/", "\\")) or _DRIVE_PREFIX_RE.match(rel_path) or "\\" in rel_path:
+        raise ValueError(f"Unified diff line {line_no}: unsafe absolute/backslash {label} path.")
+    segments = rel_path.split("/")
+    for seg in segments:
+        if seg in {"", ".", ".."} or seg.lower() == ".git":
+            raise ValueError(f"Unified diff line {line_no}: forbidden segment in {label} path.")
+
+
+def _validate_diff_header_path(
+    raw_value: str,
+    *,
+    prefix: str,
+    allow_dev_null: bool,
+    line_no: int,
+    label: str,
+) -> str:
+    path_part = raw_value.split("\t", 1)[0]
+    if path_part == "/dev/null":
+        if not allow_dev_null:
+            raise ValueError(f"Unified diff line {line_no}: /dev/null not allowed for {label}.")
+        return path_part
+    if path_part.startswith(('"', "'")):
+        raise ValueError(f"Unified diff line {line_no}: quoted {label} path is not allowed.")
+    rel = path_part[len(prefix) :] if path_part.startswith(prefix) else path_part
+    _validate_diff_rel_path(rel, line_no=line_no, label=label)
+    return path_part
+
+
+def _validate_diff_git_header(rest: str, *, line_no: int) -> None:
+    if rest.count(" b/") == 1:
+        left, right = rest.split(" b/", 1)
+        if not left.startswith("a/"):
+            raise ValueError(f"Unified diff line {line_no}: invalid diff --git source path.")
+        _validate_diff_rel_path(left[2:], line_no=line_no, label="diff --git source")
+        _validate_diff_rel_path(right, line_no=line_no, label="diff --git target")
+        return
+    parts = rest.split(" ")
+    if len(parts) != 2 or not parts[0].startswith("a/") or not parts[1].startswith("b/"):
+        raise ValueError(f"Unified diff line {line_no}: malformed diff --git header.")
+    _validate_diff_rel_path(parts[0][2:], line_no=line_no, label="diff --git source")
+    _validate_diff_rel_path(parts[1][2:], line_no=line_no, label="diff --git target")
+
+
+def validate_unified_diff(diff: str) -> None:
+    """Validate that ``diff`` is a bounded, safe, non-binary unified text diff.
+
+    Pure Python structural validation (zero Git or subprocess dependencies).
+    Preserves exact input bytes; callers should pass validated patches through
+    ``GitWorktreeManager.apply_check()`` and SHA-256-verified ``apply()``.
+    """
+    if not isinstance(diff, str):
+        raise ValueError("unified_diff must be a string.")
+    if not diff.strip():
+        raise ValueError("unified_diff must not be empty.")
+    if "\x00" in diff:
+        raise ValueError("unified_diff must not contain NUL bytes.")
+    _check_text_bytes(diff, "unified_diff", MAX_RESULT_PATCH_BYTES)
+
+    lines = diff.split("\n")
+    if diff.endswith("\n") and lines and lines[-1] == "":
+        lines.pop()
+
+    idx = 0
+    total = len(lines)
+    hunk_count = 0
+
+    def _strip_cr(line: str) -> str:
+        return line[:-1] if line.endswith("\r") else line
+
+    while idx < total:
+        line_no = idx + 1
+        line = _strip_cr(lines[idx])
+
+        if line.startswith("GIT binary patch") or line.startswith("Binary files "):
+            raise ValueError(f"Unified diff line {line_no}: binary patches are not supported.")
+
+        if line.startswith("diff --git "):
+            _validate_diff_git_header(line[len("diff --git ") :], line_no=line_no)
+            idx += 1
+            # Consume optional git extended metadata lines before '--- '.
+            while idx < total:
+                meta_no = idx + 1
+                meta = _strip_cr(lines[idx])
+                if meta.startswith("GIT binary patch") or meta.startswith("Binary files "):
+                    raise ValueError(
+                        f"Unified diff line {meta_no}: binary patches are not supported."
+                    )
+                if meta.startswith("--- "):
+                    break
+                if (
+                    _DIFF_MODE_LINE_RE.match(meta)
+                    or _DIFF_INDEX_LINE_RE.match(meta)
+                    or _DIFF_SIMILARITY_RE.match(meta)
+                ):
+                    idx += 1
+                    continue
+                if meta.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+                    rel_part = meta.split(" ", 2)[2]
+                    _validate_diff_rel_path(rel_part, line_no=meta_no, label="git metadata")
+                    idx += 1
+                    continue
+                raise ValueError(
+                    f"Unified diff line {meta_no}: expected '--- ' file header after diff --git."
+                )
+            if idx >= total:
+                raise ValueError(
+                    f"Unified diff line {line_no}: diff --git header is missing "
+                    "'--- '/'+++ ' hunks."
+                )
+            line_no = idx + 1
+            line = _strip_cr(lines[idx])
+
+        if not line.startswith("--- "):
+            raise ValueError(
+                f"Unified diff line {line_no}: expected 'diff --git ' or '--- ' header."
+            )
+        old_path = _validate_diff_header_path(
+            line[4:],
+            prefix="a/",
+            allow_dev_null=True,
+            line_no=line_no,
+            label="source",
+        )
+        idx += 1
+        if idx >= total:
+            raise ValueError(f"Unified diff line {line_no}: missing '+++ ' header after '--- '.")
+        plus_line = _strip_cr(lines[idx])
+        if not plus_line.startswith("+++ "):
+            raise ValueError(f"Unified diff line {idx + 1}: expected '+++ ' header after '--- '.")
+        new_path = _validate_diff_header_path(
+            plus_line[4:],
+            prefix="b/",
+            allow_dev_null=True,
+            line_no=idx + 1,
+            label="target",
+        )
+        if old_path == "/dev/null" and new_path == "/dev/null":
+            raise ValueError(
+                f"Unified diff line {idx + 1}: both source and target paths cannot be /dev/null."
+            )
+        idx += 1
+
+        file_hunks = 0
+        while idx < total:
+            hunk_line = _strip_cr(lines[idx])
+            if hunk_line.startswith(("diff --git ", "--- ")):
+                break
+            match = _HUNK_HEADER_RE.match(hunk_line)
+            if match is None:
+                raise ValueError(
+                    f"Unified diff line {idx + 1}: expected '@@ -old +new @@' hunk header."
+                )
+            old_remaining = int(match.group(2)) if match.group(2) is not None else 1
+            new_remaining = int(match.group(4)) if match.group(4) is not None else 1
+            idx += 1
+            file_hunks += 1
+            hunk_count += 1
+
+            while old_remaining > 0 or new_remaining > 0:
+                if idx >= total:
+                    raise ValueError(
+                        f"Unified diff ended unexpectedly inside hunk "
+                        f"(remaining old={old_remaining}, new={new_remaining})."
+                    )
+                body_line = _strip_cr(lines[idx])
+                if body_line.startswith(" "):
+                    old_remaining -= 1
+                    new_remaining -= 1
+                elif body_line.startswith("-"):
+                    old_remaining -= 1
+                elif body_line.startswith("+"):
+                    new_remaining -= 1
+                elif body_line == "\\ No newline at end of file":
+                    pass
+                else:
+                    raise ValueError(f"Unified diff line {idx + 1}: invalid hunk line prefix.")
+                if old_remaining < 0 or new_remaining < 0:
+                    raise ValueError(
+                        f"Unified diff line {idx + 1}: hunk line count exceeds header declaration."
+                    )
+                idx += 1
+
+            # Allow optional trailing '\ No newline at end of file' right after hunk completion.
+            if idx < total and _strip_cr(lines[idx]) == "\\ No newline at end of file":
+                idx += 1
+
+        if file_hunks == 0:
+            raise ValueError(f"Unified diff line {line_no}: file header has no hunks.")
+
+    if hunk_count == 0:
+        raise ValueError("unified_diff must contain at least one valid hunk.")
+
+
 def validate_agent_result_limits(result: AgentResult) -> None:
     """Enforce UTF-8 byte limits on an ``AgentResult`` (including ``model_construct``)."""
     _check_text_bytes(result.summary, "summary", MAX_RESULT_SUMMARY_BYTES)
@@ -244,6 +465,26 @@ def validate_agent_result_limits(result: AgentResult) -> None:
                 finding.evidence, f"findings[{idx}].evidence", MAX_FINDING_EVIDENCE_BYTES
             )
     _check_findings_total_bytes(result.findings)
+    if result.proposed_patch is not None:
+        if result.role != AgentRole.DEVELOPER:
+            raise ValueError("proposed_patch is only allowed for role 'developer'.")
+        if not isinstance(result.proposed_patch, ProposedPatch):
+            raise ValueError("proposed_patch must be a ProposedPatch object.")
+        if result.proposed_patch.format != "unified_diff":
+            raise ValueError("proposed_patch.format must be 'unified_diff'.")
+        validate_unified_diff(result.proposed_patch.unified_diff)
+        if result.proposed_patch.sha256 is not None:
+            if not isinstance(result.proposed_patch.sha256, str) or not _SHA256_LOWER_HEX_RE.match(
+                result.proposed_patch.sha256
+            ):
+                raise ValueError(
+                    "proposed_patch.sha256 must be a 64-character lowercase hex SHA-256."
+                )
+            expected_sha = _compute_utf8_sha256(result.proposed_patch.unified_diff)
+            if not hmac.compare_digest(result.proposed_patch.sha256, expected_sha):
+                raise ValueError(
+                    "proposed_patch.sha256 does not match UTF-8 bytes of unified_diff."
+                )
     if not isinstance(result.metadata, dict):
         raise ValueError("metadata must be a JSON object.")
     _check_json_bytes(result.metadata, "metadata", MAX_RESULT_METADATA_BYTES)
@@ -288,6 +529,7 @@ class EventType(StrEnum):
     PROVIDER_FAILED = "provider.failed"
     AGENT_RESULT_RECORDED = "agent.result_recorded"
     AGENT_RESULT_REJECTED = "agent.result_rejected"
+    PATCH_APPLIED = "workspace.patch_applied"
     VERIFICATION_RECORDED = "verification.recorded"
     APPROVAL_GRANTED = "human.approval_granted"
     APPROVAL_REJECTED = "human.approval_rejected"
@@ -544,6 +786,107 @@ class ProviderConnectivityReport(BaseModel):
     latency_ms: float | None = Field(default=None, ge=0.0)
 
 
+class ProposedPatch(BaseModel):
+    """Bounded, validated unified text diff carried by a Developer AgentResult."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    format: Literal["unified_diff"] = "unified_diff"
+    unified_diff: str = Field(min_length=1)
+    sha256: str | None = None
+
+    @field_validator("unified_diff")
+    @classmethod
+    def _validate_diff(cls, value: str) -> str:
+        validate_unified_diff(value)
+        return value
+
+    @field_validator("sha256")
+    @classmethod
+    def _validate_sha256(cls, value: str | None) -> str | None:
+        if value is not None and not _SHA256_LOWER_HEX_RE.match(value):
+            raise ValueError("sha256 must be a 64-character lowercase hex SHA-256.")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_digest_matches(self) -> ProposedPatch:
+        if self.sha256 is not None:
+            actual = self.compute_sha256()
+            if not hmac.compare_digest(self.sha256, actual):
+                raise ValueError("sha256 does not match UTF-8 bytes of unified_diff.")
+        return self
+
+    def compute_sha256(self) -> str:
+        """Return lowercase hex SHA-256 over the exact UTF-8 bytes of ``unified_diff``."""
+        return _compute_utf8_sha256(self.unified_diff)
+
+
+class PatchAppliedPayload(BaseModel):
+    """Immutable event payload recording explicit patch application to a task worktree."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    source_event_id: str = Field(min_length=1)
+    source_request_id: str | None = None
+    patch_sha256: str
+    patch_bytes: int = Field(gt=0, le=MAX_RESULT_PATCH_BYTES)
+    worktree_branch: str = Field(min_length=1)
+    base_commit: str = Field(min_length=1)
+    worktree_fingerprint: str
+    worktree_ignored_policy: Literal["included"] = "included"
+    status_lines: list[str] = Field(default_factory=list)
+    checked: Literal[True] = True
+    applied: Literal[True] = True
+    requested_by: str = Field(default="human", min_length=1)
+    summary: str = Field(min_length=1)
+
+    @field_validator("patch_sha256", "worktree_fingerprint")
+    @classmethod
+    def _validate_hex_digest(cls, value: str) -> str:
+        if not _SHA256_LOWER_HEX_RE.match(value):
+            raise ValueError("Expected a 64-character lowercase hex SHA-256 digest.")
+        return value
+
+    @field_validator("status_lines")
+    @classmethod
+    def _validate_status_lines_bytes(cls, value: list[str]) -> list[str]:
+        return _check_str_list_bytes(
+            value,
+            "status_lines",
+            max_count=MAX_PATCH_STATUS_LINES_COUNT,
+            max_item_bytes=MAX_PATCH_STATUS_LINE_BYTES,
+            max_total_bytes=MAX_PATCH_STATUS_LINES_TOTAL_BYTES,
+        )
+
+    @field_validator("requested_by")
+    @classmethod
+    def _validate_requested_by_bytes(cls, value: str) -> str:
+        return _check_text_bytes(value, "requested_by", MAX_PATCH_EVENT_ACTOR_BYTES)
+
+    @field_validator("summary")
+    @classmethod
+    def _validate_summary_bytes(cls, value: str) -> str:
+        return _check_text_bytes(value, "summary", MAX_PATCH_EVENT_SUMMARY_BYTES)
+
+
+def validate_patch_applied_payload_limits(payload: PatchAppliedPayload) -> None:
+    """Enforce UTF-8 byte limits on a ``PatchAppliedPayload``."""
+    _check_str_list_bytes(
+        payload.status_lines,
+        "status_lines",
+        max_count=MAX_PATCH_STATUS_LINES_COUNT,
+        max_item_bytes=MAX_PATCH_STATUS_LINE_BYTES,
+        max_total_bytes=MAX_PATCH_STATUS_LINES_TOTAL_BYTES,
+    )
+    _check_text_bytes(payload.requested_by, "requested_by", MAX_PATCH_EVENT_ACTOR_BYTES)
+    _check_text_bytes(payload.summary, "summary", MAX_PATCH_EVENT_SUMMARY_BYTES)
+    _check_json_bytes_bounded(
+        payload.model_dump(mode="json"),
+        "patch applied payload",
+        MAX_PATCH_EVENT_PAYLOAD_BYTES,
+    )
+
+
 class AgentResult(BaseModel):
     """Untrusted structured output from an agent step, validated at the boundary."""
 
@@ -554,6 +897,7 @@ class AgentResult(BaseModel):
     summary: str = Field(min_length=1)
     artifacts: list[str] = Field(default_factory=list)
     findings: list[ReviewFinding] = Field(default_factory=list)
+    proposed_patch: ProposedPatch | None = None
     recommended_next_state: WorkflowState | None = None
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -583,6 +927,12 @@ class AgentResult(BaseModel):
     @classmethod
     def _validate_result_metadata_bytes(cls, value: dict[str, Any]) -> dict[str, Any]:
         return _check_json_bytes(value, "metadata", MAX_RESULT_METADATA_BYTES)
+
+    @model_validator(mode="after")
+    def _validate_patch_role(self) -> AgentResult:
+        if self.proposed_patch is not None and self.role != AgentRole.DEVELOPER:
+            raise ValueError("proposed_patch is only allowed for role 'developer'.")
+        return self
 
 
 class ProviderRequest(BaseModel):

@@ -79,6 +79,21 @@ _AGENT_RESULT_RESPONSE_JSON_SCHEMA: dict[str, Any] = {
                 "additionalProperties": False,
             },
         },
+        "proposed_patch": {
+            "anyOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "format": {"type": "string", "enum": ["unified_diff"]},
+                        "unified_diff": {"type": "string"},
+                        "sha256": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    },
+                    "required": ["unified_diff"],
+                    "additionalProperties": False,
+                },
+                {"type": "null"},
+            ]
+        },
         "recommended_next_state": {
             "anyOf": [
                 {"type": "string", "enum": [state.value for state in WorkflowState]},

@@ -6,6 +6,7 @@ import argparse
 import json
 import sqlite3
 import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -13,8 +14,14 @@ from typing import Any
 from kerno.config import Settings
 from kerno.errors import InvalidStateTransitionError, KernoError
 from kerno.models import (
+    MAX_PATCH_EVENT_ACTOR_BYTES,
+    MAX_PATCH_EVENT_SUMMARY_BYTES,
+    MAX_PATCH_STATUS_LINE_BYTES,
+    MAX_PATCH_STATUS_LINES_COUNT,
+    MAX_PATCH_STATUS_LINES_TOTAL_BYTES,
     AgentResult,
     AgentRole,
+    PatchAppliedPayload,
     ResultStatus,
     VerificationCheck,
     WorkflowState,
@@ -25,7 +32,7 @@ from kerno.providers.base import RetryPolicy
 from kerno.providers.gemini import GeminiProvider
 from kerno.providers.mock import MockProvider
 from kerno.providers.openai import OpenAIProvider
-from kerno.security import configure_logging, redact_text
+from kerno.security import configure_logging, redact_text, redact_value
 from kerno.storage.sqlite import SQLiteTaskEventStore
 from kerno.verify import (
     DEFAULT_VERIFY_CHECKS,
@@ -360,6 +367,36 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional additional focus for this single proposal-only DEVELOPER request.",
     )
 
+    app_patch_p = task_sub.add_parser(
+        "apply-patch",
+        help=(
+            "Check and explicitly apply a SHA-256-verified Developer unified diff to the "
+            "task's registered worktree and record workspace.patch_applied."
+        ),
+    )
+    app_patch_p.add_argument("task_id", help="Task identifier (must be in IMPLEMENTING state).")
+    app_patch_p.add_argument(
+        "--repo",
+        type=Path,
+        required=True,
+        help="Target repository root containing the task's registered worktree.",
+    )
+    app_patch_p.add_argument(
+        "--expected-sha256",
+        required=True,
+        help="Expected 64-character hex SHA-256 digest of the exact patch UTF-8 bytes.",
+    )
+    app_patch_p.add_argument(
+        "--event-id",
+        default=None,
+        help="Optional event ID of the latest accepted Developer result carrying the patch.",
+    )
+    app_patch_p.add_argument(
+        "--actor",
+        default="human",
+        help="Local operator label (agent/LLM labels are rejected).",
+    )
+
     rev_p = task_sub.add_parser(
         "review",
         help="Run one proposal-only REVIEWER step on an approved plan and Developer proposal.",
@@ -672,6 +709,18 @@ def _handle_task_command(
         if not failed:
             next_actions["review"] = f"kerno task transition {task.task_id} --to REVIEWING"
             next_actions["pause"] = f"kerno task transition {task.task_id} --to AWAITING_APPROVAL"
+        proposal_dump = redact_value(response.agent_result.model_dump(mode="json"))
+        if response.agent_result.proposed_patch is not None:
+            # Keep pre-redaction SHA-256 visible while secret values stay redacted.
+            proposal_dump["proposed_patch"]["sha256"] = (
+                response.agent_result.proposed_patch.sha256
+                or response.agent_result.proposed_patch.compute_sha256()
+            )
+            if response.agent_result.status == ResultStatus.SUCCESS:
+                next_actions["apply_patch"] = (
+                    f"kerno task apply-patch {task.task_id} --repo <repo> "
+                    f"--expected-sha256 {proposal_dump['proposed_patch']['sha256']}"
+                )
         return {
             "task_id": task.task_id,
             "state": task.state.value,
@@ -687,7 +736,7 @@ def _handle_task_command(
             "proposal_only": True,
             "auto_transition_applied": False,
             "held_recommended_next_state": rec.value if rec is not None else None,
-            "proposal": response.agent_result.model_dump(mode="json"),
+            "proposal": proposal_dump,
             "next_actions": next_actions,
         }
 
@@ -743,6 +792,146 @@ def _handle_task_command(
         return orchestrator.check_store_integrity().model_dump(mode="json")
 
     raise ValueError(f"Unsupported task command: {cmd}")
+
+
+def _trim_utf8(text: str, max_bytes: int) -> str:
+    encoded = redact_text(text).encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return encoded.decode("utf-8")
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _bound_patch_status_lines(lines: Sequence[str]) -> list[str]:
+    bounded: list[str] = []
+    total_bytes = 0
+    for line in lines[:MAX_PATCH_STATUS_LINES_COUNT]:
+        trimmed = _trim_utf8(line, MAX_PATCH_STATUS_LINE_BYTES)
+        item_bytes = len(trimmed.encode("utf-8"))
+        if total_bytes + item_bytes > MAX_PATCH_STATUS_LINES_TOTAL_BYTES:
+            break
+        bounded.append(trimmed)
+        total_bytes += item_bytes
+    return bounded
+
+
+def _handle_task_apply_patch(args: argparse.Namespace, settings: Settings) -> int:
+    is_memory = str(settings.db_path) == ":memory:"
+    orchestrator: Orchestrator | None = None
+    store: SQLiteTaskEventStore | None = None
+    patch_applied = False
+    orchestrator, store = _create_orchestrator(settings)
+    try:
+        task, source_event, unified_diff, patch_sha256 = orchestrator.get_developer_patch_for_apply(
+            args.task_id,
+            event_id=args.event_id,
+            expected_sha256=args.expected_sha256,
+            actor=args.actor,
+        )
+        source_request_id_raw = source_event.payload.get("request_id")
+        source_request_id = (
+            source_request_id_raw
+            if isinstance(source_request_id_raw, str) and source_request_id_raw
+            else None
+        )
+        if not is_memory:
+            store.close()
+            store = None
+            orchestrator = None
+
+        patch_bytes = unified_diff.encode("utf-8")
+        manager = GitWorktreeManager(args.repo)
+        with tempfile.TemporaryDirectory(prefix="kerno-apply-patch-") as scratch:
+            patch_file = Path(scratch) / "developer.patch"
+            patch_file.write_bytes(patch_bytes)
+
+            check_result = manager.apply_check(args.task_id, patch_file)
+            if not check_result.valid:
+                _emit(
+                    {
+                        "checked": True,
+                        "applied": False,
+                        "source_event_id": source_event.event_id,
+                        "apply_check": redact_value(check_result.model_dump(mode="json")),
+                        "task_state": task.state.value,
+                    },
+                    as_json=args.json_output,
+                )
+                return 1
+
+            apply_result = manager.apply(
+                args.task_id,
+                patch_file,
+                expected_sha256=patch_sha256,
+            )
+            if not apply_result.applied:
+                _emit(
+                    {
+                        "checked": apply_result.checked,
+                        "applied": False,
+                        "source_event_id": source_event.event_id,
+                        "apply_check": redact_value(check_result.model_dump(mode="json")),
+                        "apply": redact_value(apply_result.model_dump(mode="json")),
+                        "task_state": task.state.value,
+                    },
+                    as_json=args.json_output,
+                )
+                return 1
+            patch_applied = True
+
+        snapshot = manager.snapshot(args.task_id)
+        safe_requested_by = _trim_utf8(args.actor, MAX_PATCH_EVENT_ACTOR_BYTES) or "human"
+        safe_summary = (
+            _trim_utf8(apply_result.message, MAX_PATCH_EVENT_SUMMARY_BYTES)
+            or "Patch applied to the isolated task worktree."
+        )
+        event_payload = PatchAppliedPayload(
+            source_event_id=source_event.event_id,
+            source_request_id=source_request_id,
+            patch_sha256=apply_result.patch_sha256,
+            patch_bytes=apply_result.patch_bytes,
+            worktree_branch=snapshot.branch,
+            base_commit=snapshot.head_commit_sha,
+            worktree_fingerprint=snapshot.fingerprint,
+            worktree_ignored_policy=snapshot.ignored_policy,
+            status_lines=_bound_patch_status_lines(apply_result.status_lines),
+            checked=True,
+            applied=True,
+            requested_by=safe_requested_by,
+            summary=safe_summary,
+        )
+
+        if orchestrator is None or store is None:
+            orchestrator, store = _create_orchestrator(settings)
+        event = orchestrator.record_patch_applied(
+            args.task_id,
+            event_payload,
+            expected_state=task.state,
+            expected_retry_count=task.retry_count,
+        )
+        _emit(
+            {
+                "checked": True,
+                "applied": True,
+                "source_event_id": source_event.event_id,
+                "apply_check": redact_value(check_result.model_dump(mode="json")),
+                "apply": redact_value(apply_result.model_dump(mode="json")),
+                "event": event.model_dump(mode="json"),
+                "task_state": task.state.value,
+            },
+            as_json=args.json_output,
+        )
+        return 0
+    except (KernoError, ValueError) as exc:
+        prefix = (
+            "Error (patch was applied to the task worktree and was NOT discarded): "
+            if patch_applied
+            else "Error: "
+        )
+        print(f"{prefix}{redact_text(str(exc))}", file=sys.stderr)
+        return 1
+    finally:
+        if store is not None:
+            store.close()
 
 
 def _handle_task_verify(args: argparse.Namespace, settings: Settings) -> int:
@@ -911,6 +1100,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         except (KernoError, ValueError) as exc:
             print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
             return 1
+
+    if args.command == "task" and args.task_command == "apply-patch":
+        return _handle_task_apply_patch(args, settings)
 
     if args.command == "task" and args.task_command == "verify":
         return _handle_task_verify(args, settings)

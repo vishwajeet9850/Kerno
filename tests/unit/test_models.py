@@ -9,6 +9,9 @@ from pydantic import ValidationError
 
 from kerno.config import Settings
 from kerno.models import (
+    MAX_PATCH_EVENT_PAYLOAD_BYTES,
+    MAX_PATCH_STATUS_LINES_COUNT,
+    MAX_RESULT_PATCH_BYTES,
     MAX_VERIFICATION_CHECKS_COUNT,
     MAX_VERIFICATION_MESSAGE_BYTES,
     MAX_VERIFICATION_OUTPUT_EXCERPT_BYTES,
@@ -17,6 +20,8 @@ from kerno.models import (
     AgentResult,
     AgentRole,
     EventType,
+    PatchAppliedPayload,
+    ProposedPatch,
     ResultStatus,
     ReviewFinding,
     TaskRecord,
@@ -25,6 +30,8 @@ from kerno.models import (
     VerificationCheckEvidence,
     VerificationResultPayload,
     WorkflowState,
+    validate_agent_result_limits,
+    validate_patch_applied_payload_limits,
     validate_verification_payload_limits,
 )
 
@@ -339,3 +346,146 @@ def test_verification_payload_worktree_fingerprint_validation() -> None:
             checks=[_make_check_evidence()],
             summary="Missing fingerprint.",
         )
+
+
+_VALID_SIMPLE_DIFF = (
+    "diff --git a/app.py b/app.py\n"
+    "index 1111111..2222222 100644\n"
+    "--- a/app.py\n"
+    "+++ b/app.py\n"
+    "@@ -1,2 +1,2 @@\n"
+    " def value() -> int:\n"
+    "-    return 1\n"
+    "+    return 2\n"
+)
+
+
+def test_proposed_patch_validation_and_role_restriction() -> None:
+    patch = ProposedPatch(unified_diff=_VALID_SIMPLE_DIFF)
+    digest = patch.compute_sha256()
+    assert len(digest) == 64
+    assert ProposedPatch(unified_diff=_VALID_SIMPLE_DIFF, sha256=digest).sha256 == digest
+
+    # New file, delete file, plain unified diff without diff --git, and CRLF are accepted.
+    new_file_diff = "--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,1 @@\n+hello\n"
+    delete_file_diff = "--- a/old.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-bye\n"
+    crlf_diff = _VALID_SIMPLE_DIFF.replace("\n", "\r\n")
+    assert ProposedPatch(unified_diff=new_file_diff).format == "unified_diff"
+    assert ProposedPatch(unified_diff=delete_file_diff).format == "unified_diff"
+    assert ProposedPatch(unified_diff=crlf_diff).unified_diff == crlf_diff
+
+    # Only DEVELOPER may carry proposed_patch.
+    dev_res = AgentResult(
+        role=AgentRole.DEVELOPER,
+        status=ResultStatus.SUCCESS,
+        summary="Propose returning 2.",
+        proposed_patch=patch,
+    )
+    assert dev_res.proposed_patch == patch
+    for role in (AgentRole.ARCHITECT, AgentRole.REVIEWER, AgentRole.VERIFIER):
+        with pytest.raises(ValidationError):
+            AgentResult(
+                role=role,
+                status=ResultStatus.SUCCESS,
+                summary="Should not carry patch.",
+                proposed_patch=patch,
+            )
+
+    # Bad sha256 format or digest mismatch rejected.
+    with pytest.raises(ValidationError):
+        ProposedPatch(unified_diff=_VALID_SIMPLE_DIFF, sha256="not-a-sha")
+    with pytest.raises(ValidationError):
+        ProposedPatch(unified_diff=_VALID_SIMPLE_DIFF, sha256="0" * 64)
+    with pytest.raises(ValidationError):
+        ProposedPatch(unified_diff=_VALID_SIMPLE_DIFF, format="git_bundle")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        ProposedPatch(unified_diff=_VALID_SIMPLE_DIFF, extra="x")  # type: ignore[call-arg]
+
+    # Exact UTF-8 byte cap enforced (including multibyte UTF-8 characters).
+    header = "--- a/u.txt\n+++ b/u.txt\n@@ -0,0 +1,1 @@\n+"
+    trailer = "\n"
+    remaining = MAX_RESULT_PATCH_BYTES - len((header + trailer).encode("utf-8"))
+    n_emoji, rem = divmod(remaining, 4)
+    exact_diff = header + ("🚀" * n_emoji) + ("a" * rem) + trailer
+    assert len(exact_diff.encode("utf-8")) == MAX_RESULT_PATCH_BYTES
+    assert ProposedPatch(unified_diff=exact_diff).unified_diff == exact_diff
+    with pytest.raises(ValidationError):
+        ProposedPatch(unified_diff=exact_diff[:-1] + "aa\n")
+
+    # Malformed or unsafe unified diffs rejected.
+    bad_diffs = [
+        "",
+        "   \n",
+        "rm -rf /\n",
+        "--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-a\n+b\x00\n",
+        "--- a/app.py\n",
+        "--- a/app.py\n+++ b/app.py\n",
+        "--- /dev/null\n+++ /dev/null\n@@ -0,0 +0,0 @@\n",
+        "--- a/app.py\n+++ b/app.py\n@@ -bad +1 @@\n-a\n+b\n",
+        "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n-a\n+b\n",
+        "--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n-a\n+b\n+c\n",
+        "--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n*invalid\n",
+        "diff --git a/x b/x\nGIT binary patch\nliteral 0\n",
+        "--- a/../escape.py\n+++ b/../escape.py\n@@ -1 +1 @@\n-a\n+b\n",
+        "--- /etc/passwd\n+++ /etc/passwd\n@@ -1 +1 @@\n-a\n+b\n",
+        "--- a/C:\\win.py\n+++ b/C:\\win.py\n@@ -1 +1 @@\n-a\n+b\n",
+        "--- a/.git/config\n+++ b/.git/config\n@@ -1 +1 @@\n-a\n+b\n",
+        '--- "a/quoted.py"\n+++ "b/quoted.py"\n@@ -1 +1 @@\n-a\n+b\n',
+        "diff --git a/only_header.py b/only_header.py\nindex 111..222 100644\n",
+        "diff --git a/.git/HEAD b/.git/HEAD\n"
+        "--- a/.git/HEAD\n"
+        "+++ b/.git/HEAD\n"
+        "@@ -1 +1 @@\n-a\n+b\n",
+    ]
+    for bad in bad_diffs:
+        with pytest.raises(ValidationError):
+            ProposedPatch(unified_diff=bad)
+
+    # model_construct bypasses are still caught by validate_agent_result_limits.
+    bypassed = AgentResult.model_construct(
+        role=AgentRole.ARCHITECT,
+        status=ResultStatus.SUCCESS,
+        summary="bypass",
+        artifacts=[],
+        findings=[],
+        proposed_patch=patch,
+        recommended_next_state=None,
+        confidence=1.0,
+        metadata={},
+    )
+    with pytest.raises(ValueError, match="developer"):
+        validate_agent_result_limits(bypassed)
+
+
+def test_patch_applied_payload_validation_and_limits() -> None:
+    assert EventType.PATCH_APPLIED.value == "workspace.patch_applied"
+    payload = PatchAppliedPayload(
+        source_event_id="evt_dev_1",
+        source_request_id="req_1",
+        patch_sha256="a" * 64,
+        patch_bytes=128,
+        worktree_branch="kerno/task-1",
+        base_commit="b" * 40,
+        worktree_fingerprint="c" * 64,
+        status_lines=[" M app.py"],
+        summary="Patch applied.",
+    )
+    validate_patch_applied_payload_limits(payload)
+    assert payload.worktree_ignored_policy == "included"
+    assert payload.checked is True
+    assert payload.applied is True
+
+    # Extra host paths and invalid digests/flags are rejected.
+    with pytest.raises(ValidationError):
+        PatchAppliedPayload.model_validate(
+            {**payload.model_dump(), "worktree_path": "/abs/host/worktree"}
+        )
+    with pytest.raises(ValidationError):
+        PatchAppliedPayload.model_validate({**payload.model_dump(), "patch_sha256": "BAD"})
+    with pytest.raises(ValidationError):
+        PatchAppliedPayload.model_validate({**payload.model_dump(), "applied": False})
+    with pytest.raises(ValidationError):
+        PatchAppliedPayload.model_validate(
+            {**payload.model_dump(), "status_lines": ["x"] * (MAX_PATCH_STATUS_LINES_COUNT + 1)}
+        )
+    assert MAX_PATCH_EVENT_PAYLOAD_BYTES > 0
