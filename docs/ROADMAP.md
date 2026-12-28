@@ -122,7 +122,8 @@
 - [x] Implement deterministic `VerificationEngine` (M2 Slice 5) running fixed allowlisted `pytest`, `Ruff check`, and `Ruff format --check` checks inside the hardened non-root Docker sandbox (`kerno workspace verify --check/--fail-fast` and `kerno task verify`), persisting immutable `VERIFICATION_RECORDED` events (CAS-checked against `VERIFYING`, schema stays v1, no auto-transitions, no arbitrary commands; offline suite and real-Docker CI run `51830630403` passed).
 - [ ] Deferred security & static-analysis checks: type checks (`mypy`/`pyright`), `Bandit`, and `Gitleaks` (not yet implemented).
 - [ ] Optional cryptographic event hash-chaining for tamper-evident local provenance (`AUD-012`, deferred).
-- [ ] Implement human approval workflow (`AWAITING_APPROVAL` CLI/API approve & reject commands) guarding merges, pushes, and destructive operations.
+- [x] Implement CLI human approval/rejection flow for verified workspace changes (M2 Slice 6: `VERIFYING -> AWAITING_APPROVAL -> COMPLETED | CANCELLED | IMPLEMENTING` via `kerno task request-approval`, `approve-verified`, and `reject-verified`, requiring non-stale passing `VERIFICATION_RECORDED` evidence, preserving `ApprovalAuthorizer`, retry limits, redaction, and CAS; rejection leaves worktree and `main` unchanged; never merges, pushes, or runs destructive actions).
+- [ ] HTTP API/UI approval endpoints and guarded merge, push, and destructive-operation execution (deferred; local CLI flow only in M2 Slice 6).
 - [ ] Implement stagnation / oscillation detection in the orchestrator.
 
 **Exit Gate:** Acceptance test proves an agent modifies code in an isolated worktree, fails verification, iterates with Reviewer feedback, passes verification, and awaits human approval without touching `main` or leaking secrets.

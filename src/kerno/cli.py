@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from kerno.config import Settings
-from kerno.errors import InvalidStateTransitionError, KernoError
+from kerno.errors import InvalidStateTransitionError, KernoError, WorkspaceError
 from kerno.models import (
     AgentResult,
     AgentRole,
@@ -229,6 +229,75 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Local operator label (unauthenticated trusted-local-user mode).",
     )
     reject_p.add_argument("--reason", default="", help="Optional audit reason.")
+
+    req_ver_p = task_sub.add_parser(
+        "request-approval",
+        help="Pause a task in VERIFYING -> AWAITING_APPROVAL after passing verification.",
+    )
+    req_ver_p.add_argument("task_id", help="Task identifier.")
+    req_ver_p.add_argument(
+        "--verification-event-id",
+        default=None,
+        help="Optional event ID of the latest passing verification.recorded event.",
+    )
+    req_ver_p.add_argument(
+        "--actor",
+        default="human",
+        help="Local operator label (agent/LLM labels are rejected).",
+    )
+    req_ver_p.add_argument("--reason", default="", help="Optional audit reason.")
+    req_ver_p.add_argument(
+        "--repo",
+        type=Path,
+        default=None,
+        help="Optional repository root to confirm live worktree branch/HEAD match verification.",
+    )
+
+    app_ver_p = task_sub.add_parser(
+        "approve-verified",
+        help=(
+            "Approve verified workspace changes (AWAITING_APPROVAL -> COMPLETED; "
+            "trusted local CLI operator, never merges or pushes)."
+        ),
+    )
+    app_ver_p.add_argument("task_id", help="Task identifier.")
+    app_ver_p.add_argument(
+        "--verification-event-id",
+        default=None,
+        help="Optional pinned verification.recorded event ID to confirm.",
+    )
+    app_ver_p.add_argument(
+        "--actor",
+        default="human",
+        help="Local operator label (unauthenticated trusted-local-user mode).",
+    )
+    app_ver_p.add_argument("--reason", default="", help="Optional audit reason.")
+    app_ver_p.add_argument(
+        "--repo",
+        type=Path,
+        default=None,
+        help="Optional repository root to confirm live worktree branch/HEAD match verification.",
+    )
+
+    rej_ver_p = task_sub.add_parser(
+        "reject-verified",
+        help=(
+            "Reject verified workspace changes (AWAITING_APPROVAL -> CANCELLED or IMPLEMENTING; "
+            "leaves worktree and main unchanged)."
+        ),
+    )
+    rej_ver_p.add_argument("task_id", help="Task identifier.")
+    rej_ver_p.add_argument(
+        "--return-to-implementing",
+        action="store_true",
+        help="Return task to IMPLEMENTING (consumes one retry) instead of cancelling.",
+    )
+    rej_ver_p.add_argument(
+        "--actor",
+        default="human",
+        help="Local operator label (unauthenticated trusted-local-user mode).",
+    )
+    rej_ver_p.add_argument("--reason", default="", help="Optional audit reason.")
 
     rec_p = task_sub.add_parser("record-event", help="Record an AgentResult event on a task.")
     rec_p.add_argument("task_id", help="Task identifier.")
@@ -508,6 +577,67 @@ def _handle_task_command(
             actor=args.actor,
             reason=args.reason,
             return_to_planning=args.return_to_planning,
+        )
+        return task.model_dump(mode="json")
+
+    if cmd == "request-approval":
+        live_branch: str | None = None
+        live_head_commit: str | None = None
+        if args.repo is not None:
+            ws_info = GitWorktreeManager(args.repo).status(args.task_id)
+            if not ws_info.exists or not ws_info.registered:
+                raise WorkspaceError(
+                    f"Registered task worktree does not exist for task '{args.task_id}'."
+                )
+            if not ws_info.branch or not ws_info.head_commit_sha:
+                raise WorkspaceError(
+                    f"Task worktree for '{args.task_id}' must be on a named branch with a valid "
+                    "HEAD commit."
+                )
+            live_branch = ws_info.branch
+            live_head_commit = ws_info.head_commit_sha
+        task = orchestrator.request_verified_approval(
+            args.task_id,
+            verification_event_id=args.verification_event_id,
+            actor=args.actor,
+            reason=args.reason,
+            live_branch=live_branch,
+            live_head_commit=live_head_commit,
+        )
+        return task.model_dump(mode="json")
+
+    if cmd == "approve-verified":
+        live_branch = None
+        live_head_commit = None
+        if args.repo is not None:
+            ws_info = GitWorktreeManager(args.repo).status(args.task_id)
+            if not ws_info.exists or not ws_info.registered:
+                raise WorkspaceError(
+                    f"Registered task worktree does not exist for task '{args.task_id}'."
+                )
+            if not ws_info.branch or not ws_info.head_commit_sha:
+                raise WorkspaceError(
+                    f"Task worktree for '{args.task_id}' must be on a named branch with a valid "
+                    "HEAD commit."
+                )
+            live_branch = ws_info.branch
+            live_head_commit = ws_info.head_commit_sha
+        task = orchestrator.approve_verified_changes(
+            args.task_id,
+            verification_event_id=args.verification_event_id,
+            actor=args.actor,
+            reason=args.reason,
+            live_branch=live_branch,
+            live_head_commit=live_head_commit,
+        )
+        return task.model_dump(mode="json")
+
+    if cmd == "reject-verified":
+        task = orchestrator.reject_verified_changes(
+            args.task_id,
+            actor=args.actor,
+            reason=args.reason,
+            return_to_implementing=args.return_to_implementing,
         )
         return task.model_dump(mode="json")
 
