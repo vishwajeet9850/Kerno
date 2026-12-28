@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import Mapping
 from typing import Any
@@ -88,6 +89,8 @@ _APPROVAL_TARGETS: frozenset[WorkflowState] = frozenset(
 
 VERIFICATION_ACTOR = "verifier:docker"
 VERIFIED_APPROVAL_SCOPE = "verified_workspace_changes"
+_WORKTREE_IGNORED_POLICY_INCLUDED = "included"
+_SHA256_LOWER_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _AGENT_ACTOR_PREFIXES = (
     AgentRole.ORCHESTRATOR.value,
     AgentRole.ARCHITECT.value,
@@ -428,6 +431,10 @@ class Orchestrator:
                         event.payload.get("approval_scope") != VERIFIED_APPROVAL_SCOPE
                         or not isinstance(event.payload.get("verification_event_id"), str)
                         or not event.payload.get("verification_event_id")
+                        or not isinstance(event.payload.get("worktree_fingerprint"), str)
+                        or not _SHA256_LOWER_HEX_RE.match(event.payload["worktree_fingerprint"])
+                        or event.payload.get("worktree_ignored_policy")
+                        != _WORKTREE_IGNORED_POLICY_INCLUDED
                     )
                 ):
                     issues.append(
@@ -436,8 +443,10 @@ class Orchestrator:
                             field="payload",
                             message=(
                                 "human.approval_granted to COMPLETED must carry "
-                                f"approval_scope='{VERIFIED_APPROVAL_SCOPE}' and a non-empty "
-                                "verification_event_id."
+                                f"approval_scope='{VERIFIED_APPROVAL_SCOPE}', a non-empty "
+                                "verification_event_id, a valid SHA-256 worktree_fingerprint, "
+                                "and worktree_ignored_policy="
+                                f"'{_WORKTREE_IGNORED_POLICY_INCLUDED}'."
                             ),
                             event_id=event.event_id,
                             sequence_id=event.sequence_id,
@@ -968,31 +977,61 @@ class Orchestrator:
         parsed: VerificationResultPayload,
         from_state: WorkflowState,
         to_state: WorkflowState,
-        live_branch: str | None,
-        live_head_commit: str | None,
+        live_branch: str,
+        live_head_commit: str,
+        live_worktree_fingerprint: str,
     ) -> None:
-        if live_branch is not None and live_branch != parsed.worktree_branch:
+        if not live_branch or not live_head_commit or not live_worktree_fingerprint:
+            raise InvalidStateTransitionError(
+                from_state.value,
+                to_state.value,
+                "Live worktree branch, HEAD commit, and snapshot fingerprint are required to "
+                "confirm verification freshness.",
+            )
+        if not _SHA256_LOWER_HEX_RE.match(live_worktree_fingerprint):
+            raise InvalidStateTransitionError(
+                from_state.value,
+                to_state.value,
+                "Live worktree snapshot fingerprint must be a 64-character lowercase hex SHA-256.",
+            )
+        if parsed.head_commit is None:
+            raise InvalidStateTransitionError(
+                from_state.value,
+                to_state.value,
+                "Verification record is missing head_commit; re-run verification before "
+                "requesting or granting approval.",
+            )
+        if (
+            parsed.worktree_fingerprint is None
+            or parsed.worktree_ignored_policy != _WORKTREE_IGNORED_POLICY_INCLUDED
+        ):
+            raise InvalidStateTransitionError(
+                from_state.value,
+                to_state.value,
+                "Verification record is missing worktree_fingerprint (or uses an unsupported "
+                "ignored-file policy); re-run verification before requesting or granting approval.",
+            )
+        if live_branch != parsed.worktree_branch:
             raise InvalidStateTransitionError(
                 from_state.value,
                 to_state.value,
                 f"Worktree branch '{live_branch}' does not match verified branch "
                 f"'{parsed.worktree_branch}' (stale verification).",
             )
-        if live_head_commit is not None:
-            if parsed.head_commit is None:
-                raise InvalidStateTransitionError(
-                    from_state.value,
-                    to_state.value,
-                    "Verification record is missing head_commit; cannot confirm worktree "
-                    "freshness.",
-                )
-            if live_head_commit != parsed.head_commit:
-                raise InvalidStateTransitionError(
-                    from_state.value,
-                    to_state.value,
-                    f"Worktree HEAD '{live_head_commit}' does not match verified HEAD "
-                    f"'{parsed.head_commit}' (stale verification).",
-                )
+        if live_head_commit != parsed.head_commit:
+            raise InvalidStateTransitionError(
+                from_state.value,
+                to_state.value,
+                f"Worktree HEAD '{live_head_commit}' does not match verified HEAD "
+                f"'{parsed.head_commit}' (stale verification).",
+            )
+        if live_worktree_fingerprint != parsed.worktree_fingerprint:
+            raise InvalidStateTransitionError(
+                from_state.value,
+                to_state.value,
+                f"Worktree content/state fingerprint '{live_worktree_fingerprint}' does not match "
+                f"verified fingerprint '{parsed.worktree_fingerprint}' (stale verification).",
+            )
 
     def _validate_passing_verification_in_episode(
         self,
@@ -1001,8 +1040,9 @@ class Orchestrator:
         from_state: WorkflowState,
         to_state: WorkflowState,
         expected_event_id: str | None = None,
-        live_branch: str | None = None,
-        live_head_commit: str | None = None,
+        live_branch: str,
+        live_head_commit: str,
+        live_worktree_fingerprint: str,
     ) -> tuple[TaskEvent, VerificationResultPayload]:
         verifications = [
             ev for ev in episode_events if ev.event_type == EventType.VERIFICATION_RECORDED
@@ -1056,6 +1096,7 @@ class Orchestrator:
             to_state=to_state,
             live_branch=live_branch,
             live_head_commit=live_head_commit,
+            live_worktree_fingerprint=live_worktree_fingerprint,
         )
         return latest, parsed
 
@@ -1118,8 +1159,9 @@ class Orchestrator:
         verification_event_id: str | None = None,
         actor: str = AgentRole.HUMAN.value,
         reason: str = "",
-        live_branch: str | None = None,
-        live_head_commit: str | None = None,
+        live_branch: str,
+        live_head_commit: str,
+        live_worktree_fingerprint: str,
     ) -> TaskRecord:
         """Pause a verified task in ``VERIFYING -> AWAITING_APPROVAL`` for human sign-off."""
         task = self.get_task(task_id)
@@ -1154,6 +1196,7 @@ class Orchestrator:
             expected_event_id=verification_event_id,
             live_branch=live_branch,
             live_head_commit=live_head_commit,
+            live_worktree_fingerprint=live_worktree_fingerprint,
         )
 
         next_retry_count = self._state_machine.validate_transition(
@@ -1168,6 +1211,8 @@ class Orchestrator:
                 "verification_passed": True,
                 "worktree_branch": ver_payload.worktree_branch,
                 "head_commit": ver_payload.head_commit,
+                "worktree_fingerprint": ver_payload.worktree_fingerprint,
+                "worktree_ignored_policy": ver_payload.worktree_ignored_policy,
                 "reason": reason or "Verified workspace changes awaiting human approval",
                 "retry_count": next_retry_count,
             }
@@ -1201,8 +1246,9 @@ class Orchestrator:
         actor: str = AgentRole.HUMAN.value,
         reason: str = "",
         approval_token: str | None = None,
-        live_branch: str | None = None,
-        live_head_commit: str | None = None,
+        live_branch: str,
+        live_head_commit: str,
+        live_worktree_fingerprint: str,
     ) -> TaskRecord:
         """Explicitly approve verified workspace changes (``AWAITING_APPROVAL -> COMPLETED``).
 
@@ -1240,7 +1286,21 @@ class Orchestrator:
             expected_event_id=pinned_event_id,
             live_branch=live_branch,
             live_head_commit=live_head_commit,
+            live_worktree_fingerprint=live_worktree_fingerprint,
         )
+        if (
+            awaiting_ev.payload.get("worktree_branch") != ver_payload.worktree_branch
+            or awaiting_ev.payload.get("head_commit") != ver_payload.head_commit
+            or awaiting_ev.payload.get("worktree_fingerprint") != ver_payload.worktree_fingerprint
+            or awaiting_ev.payload.get("worktree_ignored_policy")
+            != ver_payload.worktree_ignored_policy
+        ):
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.COMPLETED.value,
+                "Pinned approval request worktree metadata does not match the verified record "
+                "(stale verification).",
+            )
 
         next_retry_count = self._state_machine.validate_transition(task, WorkflowState.COMPLETED)
         now = utc_now()
@@ -1251,6 +1311,8 @@ class Orchestrator:
                 "verification_id": ver_payload.verification_id,
                 "worktree_branch": ver_payload.worktree_branch,
                 "head_commit": ver_payload.head_commit,
+                "worktree_fingerprint": ver_payload.worktree_fingerprint,
+                "worktree_ignored_policy": ver_payload.worktree_ignored_policy,
                 "principal_id": auth_result.principal_id,
                 "auth_method": auth_result.auth_method,
                 "reason": reason or "Human approved verified workspace changes",

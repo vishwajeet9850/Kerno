@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from kerno.config import Settings
-from kerno.errors import InvalidStateTransitionError, KernoError, WorkspaceError
+from kerno.errors import InvalidStateTransitionError, KernoError
 from kerno.models import (
     AgentResult,
     AgentRole,
@@ -249,8 +249,8 @@ def _build_parser() -> argparse.ArgumentParser:
     req_ver_p.add_argument(
         "--repo",
         type=Path,
-        default=None,
-        help="Optional repository root to confirm live worktree branch/HEAD match verification.",
+        required=True,
+        help="Repository root to verify live worktree branch, HEAD, and content snapshot.",
     )
 
     app_ver_p = task_sub.add_parser(
@@ -275,8 +275,8 @@ def _build_parser() -> argparse.ArgumentParser:
     app_ver_p.add_argument(
         "--repo",
         type=Path,
-        default=None,
-        help="Optional repository root to confirm live worktree branch/HEAD match verification.",
+        required=True,
+        help="Repository root to verify live worktree branch, HEAD, and content snapshot.",
     )
 
     rej_ver_p = task_sub.add_parser(
@@ -581,54 +581,28 @@ def _handle_task_command(
         return task.model_dump(mode="json")
 
     if cmd == "request-approval":
-        live_branch: str | None = None
-        live_head_commit: str | None = None
-        if args.repo is not None:
-            ws_info = GitWorktreeManager(args.repo).status(args.task_id)
-            if not ws_info.exists or not ws_info.registered:
-                raise WorkspaceError(
-                    f"Registered task worktree does not exist for task '{args.task_id}'."
-                )
-            if not ws_info.branch or not ws_info.head_commit_sha:
-                raise WorkspaceError(
-                    f"Task worktree for '{args.task_id}' must be on a named branch with a valid "
-                    "HEAD commit."
-                )
-            live_branch = ws_info.branch
-            live_head_commit = ws_info.head_commit_sha
+        snapshot = GitWorktreeManager(args.repo).snapshot(args.task_id)
         task = orchestrator.request_verified_approval(
             args.task_id,
             verification_event_id=args.verification_event_id,
             actor=args.actor,
             reason=args.reason,
-            live_branch=live_branch,
-            live_head_commit=live_head_commit,
+            live_branch=snapshot.branch,
+            live_head_commit=snapshot.head_commit_sha,
+            live_worktree_fingerprint=snapshot.fingerprint,
         )
         return task.model_dump(mode="json")
 
     if cmd == "approve-verified":
-        live_branch = None
-        live_head_commit = None
-        if args.repo is not None:
-            ws_info = GitWorktreeManager(args.repo).status(args.task_id)
-            if not ws_info.exists or not ws_info.registered:
-                raise WorkspaceError(
-                    f"Registered task worktree does not exist for task '{args.task_id}'."
-                )
-            if not ws_info.branch or not ws_info.head_commit_sha:
-                raise WorkspaceError(
-                    f"Task worktree for '{args.task_id}' must be on a named branch with a valid "
-                    "HEAD commit."
-                )
-            live_branch = ws_info.branch
-            live_head_commit = ws_info.head_commit_sha
+        snapshot = GitWorktreeManager(args.repo).snapshot(args.task_id)
         task = orchestrator.approve_verified_changes(
             args.task_id,
             verification_event_id=args.verification_event_id,
             actor=args.actor,
             reason=args.reason,
-            live_branch=live_branch,
-            live_head_commit=live_head_commit,
+            live_branch=snapshot.branch,
+            live_head_commit=snapshot.head_commit_sha,
+            live_worktree_fingerprint=snapshot.fingerprint,
         )
         return task.model_dump(mode="json")
 

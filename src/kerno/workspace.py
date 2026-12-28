@@ -24,7 +24,7 @@ import subprocess
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -50,6 +50,13 @@ _BRANCH_PREFIX = "kerno/"
 _GIT_TIMEOUT_SECONDS = 30.0
 # Maximum patch size accepted by ``workspace apply-check`` and ``workspace apply`` (1 MiB).
 MAX_PATCH_BYTES = 1_048_576
+# Ignored-file policy for worktree verification snapshots (documented in ADR-0014):
+# Docker mounts the entire worktree read-only and verification disables cache/bytecode writes,
+# so ignored files are included in the snapshot hash alongside tracked and untracked files.
+WORKTREE_IGNORED_POLICY: Literal["included"] = "included"
+MAX_SNAPSHOT_ENTRIES = 50_000
+MAX_SNAPSHOT_BYTES = 512 * 1024 * 1024
+_SNAPSHOT_VERSION_HEADER = b"kerno-worktree-snapshot-v1\x00"
 _READ_CHUNK_BYTES = 65_536
 _FORBIDDEN_GIT_MODES: dict[str, str] = {
     "120000": "symlink",
@@ -76,6 +83,33 @@ class WorkspaceInfo(BaseModel):
     removed: bool = False
     branch_deleted: bool | None = None
     note: str | None = None
+
+
+class WorktreeSnapshot(BaseModel):
+    """Deterministic content-and-state snapshot of a registered task Git worktree."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    task_id: str = Field(min_length=1)
+    repo_root: str = Field(min_length=1)
+    worktree_path: str = Field(min_length=1)
+    branch: str = Field(min_length=1)
+    head_commit_sha: str = Field(min_length=1)
+    fingerprint: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+    ignored_policy: Literal["included"] = WORKTREE_IGNORED_POLICY
+    entry_count: int = Field(ge=0)
+    total_bytes: int = Field(ge=0)
+    ignored_entry_count: int = Field(ge=0)
+
+
+def _hash_snapshot_field(hasher: hashlib._Hash, tag: bytes, data: bytes) -> None:
+    """Feed a length-prefixed, domain-separated field into a SHA-256 hasher."""
+    hasher.update(tag)
+    hasher.update(b":")
+    hasher.update(str(len(data)).encode("ascii"))
+    hasher.update(b":")
+    hasher.update(data)
+    hasher.update(b"\n")
 
 
 class PatchCheckResult(BaseModel):
@@ -612,6 +646,216 @@ class GitWorktreeManager:
             branch_created=branch_created,
             clean=len(wt_lines) == 0,
             status_lines=wt_lines,
+        )
+
+    def _hash_regular_file(
+        self,
+        path: Path,
+        lstat_info: os.stat_result,
+        *,
+        remaining_bytes: int,
+    ) -> tuple[int, str]:
+        """Stream-hash a regular non-symlink file while enforcing ``remaining_bytes``."""
+        if lstat_info.st_size > remaining_bytes:
+            raise WorkspaceError(
+                f"Worktree snapshot exceeded maximum size of {MAX_SNAPSHOT_BYTES} bytes."
+            )
+        flags = os.O_RDONLY
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(path, flags)
+        except OSError as exc:
+            raise WorkspaceError(
+                f"Failed to read worktree file '{redact_text(str(path))}': {redact_text(str(exc))}"
+            ) from exc
+
+        file_hasher = hashlib.sha256()
+        total_read = 0
+        try:
+            fstat_info = os.fstat(fd)
+            if not stat.S_ISREG(fstat_info.st_mode):
+                raise WorkspaceError(
+                    f"Worktree entry is no longer a regular file: '{redact_text(str(path))}'."
+                )
+            if not os.path.samestat(lstat_info, fstat_info):
+                raise WorkspaceError(
+                    f"Worktree file changed while snapshotting: '{redact_text(str(path))}'."
+                )
+            if fstat_info.st_size > remaining_bytes:
+                raise WorkspaceError(
+                    f"Worktree snapshot exceeded maximum size of {MAX_SNAPSHOT_BYTES} bytes."
+                )
+            while True:
+                chunk = os.read(fd, _READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total_read += len(chunk)
+                if total_read > remaining_bytes:
+                    raise WorkspaceError(
+                        f"Worktree snapshot exceeded maximum size of {MAX_SNAPSHOT_BYTES} bytes."
+                    )
+                file_hasher.update(chunk)
+            if total_read != fstat_info.st_size:
+                raise WorkspaceError(
+                    f"Worktree file size changed while snapshotting: '{redact_text(str(path))}'."
+                )
+        finally:
+            os.close(fd)
+        return total_read, file_hasher.hexdigest()
+
+    def _collect_snapshot_entries(
+        self,
+        resolved_wt: Path,
+    ) -> list[tuple[bytes, str, Path, os.stat_result]]:
+        """Collect all non-root-``.git`` entries recursively without following symlinks."""
+        collected: list[tuple[bytes, str, Path, os.stat_result]] = []
+        pending_dirs: list[tuple[Path, tuple[str, ...]]] = [(resolved_wt, ())]
+        while pending_dirs:
+            current_dir, rel_parts = pending_dirs.pop()
+            try:
+                with os.scandir(current_dir) as it:
+                    for entry in it:
+                        child_parts = (*rel_parts, entry.name)
+                        # Skip only the worktree-root .git gitdir pointer file;
+                        # nested .git entries are part of the mounted workspace tree.
+                        if child_parts == (".git",):
+                            continue
+                        if len(collected) >= MAX_SNAPSHOT_ENTRIES:
+                            raise WorkspaceError(
+                                "Worktree snapshot exceeded maximum entry count of "
+                                f"{MAX_SNAPSHOT_ENTRIES}."
+                            )
+                        child_path = Path(entry.path)
+                        try:
+                            st = os.lstat(child_path)
+                        except OSError as exc:
+                            raise WorkspaceError(
+                                f"Failed to stat worktree entry '{redact_text(entry.path)}': "
+                                f"{redact_text(str(exc))}"
+                            ) from exc
+                        rel_posix = "/".join(child_parts)
+                        rel_bytes = rel_posix.encode("utf-8", errors="surrogateescape")
+                        collected.append((rel_bytes, rel_posix, child_path, st))
+                        if stat.S_ISDIR(st.st_mode):
+                            pending_dirs.append((child_path, child_parts))
+            except OSError as exc:
+                raise WorkspaceError(
+                    f"Failed to scan worktree directory '{redact_text(str(current_dir))}': "
+                    f"{redact_text(str(exc))}"
+                ) from exc
+        collected.sort(key=lambda item: item[0])
+        return collected
+
+    def snapshot(self, task_id: str) -> WorktreeSnapshot:
+        """Compute a deterministic SHA-256 snapshot of the task worktree (read-only).
+
+        Covers branch, ``HEAD``, read-only ``git status --porcelain=v2 -z``
+        (including staged/unstaged/index-mode/untracked/ignored status records),
+        and every non-root-``.git`` filesystem entry — tracked, untracked, and
+        **ignored** files alike (``ignored_policy="included"``) — without following
+        symlinks. Fails closed on special files, symlinked root ``.git``, detached
+        ``HEAD``, or entries/bytes exceeding configured safety limits.
+        """
+        safe_id, repo_root, resolved_wt, current_branch = self.require_registered_worktree(
+            task_id, operation="workspace snapshot"
+        )
+        if not current_branch or current_branch == "HEAD":
+            raise WorkspaceError(
+                f"Task worktree for '{safe_id}' must be on a named branch (not detached HEAD)."
+            )
+        root_git_entry = resolved_wt / ".git"
+        if root_git_entry.is_symlink():
+            raise WorkspaceError(f"Refusing symlinked .git entry in worktree '{resolved_wt}'.")
+
+        head_sha = self._run_git(
+            ["--no-optional-locks", "rev-parse", "--verify", "HEAD"],
+            cwd=resolved_wt,
+        ).stdout.strip()
+        if not head_sha:
+            raise WorkspaceError(f"Could not resolve HEAD commit for worktree '{resolved_wt}'.")
+
+        status_proc = self._run_git_bytes(
+            [
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--untracked-files=all",
+                "--ignored=matching",
+            ],
+            cwd=resolved_wt,
+            input_bytes=b"",
+        )
+        if status_proc.returncode != 0:
+            detail = redact_text(
+                (status_proc.stderr or status_proc.stdout).decode("utf-8", errors="replace").strip()
+            )
+            raise WorkspaceError(
+                f"Git status failed during worktree snapshot (exit {status_proc.returncode}): "
+                f"{detail or 'unknown error'}"
+            )
+        ignored_entry_count = sum(
+            1 for rec in status_proc.stdout.split(b"\x00") if rec.startswith(b"! ")
+        )
+
+        entries = self._collect_snapshot_entries(resolved_wt)
+        hasher = hashlib.sha256()
+        hasher.update(_SNAPSHOT_VERSION_HEADER)
+        _hash_snapshot_field(hasher, b"branch", current_branch.encode("utf-8"))
+        _hash_snapshot_field(hasher, b"head", head_sha.encode("utf-8"))
+        _hash_snapshot_field(hasher, b"ignored_policy", WORKTREE_IGNORED_POLICY.encode("ascii"))
+        _hash_snapshot_field(hasher, b"git_status_v2_z", status_proc.stdout)
+
+        total_bytes = 0
+        for rel_bytes, rel_posix, entry_path, st in entries:
+            if stat.S_ISLNK(st.st_mode):
+                try:
+                    target = os.fsencode(os.readlink(entry_path))
+                except OSError as exc:
+                    raise WorkspaceError(
+                        f"Failed to read symlink '{redact_text(rel_posix)}': "
+                        f"{redact_text(str(exc))}"
+                    ) from exc
+                _hash_snapshot_field(hasher, b"symlink", rel_bytes)
+                _hash_snapshot_field(hasher, b"target", target)
+            elif stat.S_ISDIR(st.st_mode):
+                _hash_snapshot_field(hasher, b"dir", rel_bytes)
+            elif stat.S_ISREG(st.st_mode):
+                file_bytes, file_sha = self._hash_regular_file(
+                    entry_path,
+                    st,
+                    remaining_bytes=MAX_SNAPSHOT_BYTES - total_bytes,
+                )
+                total_bytes += file_bytes
+                mode_tag = (
+                    b"win"
+                    if os.name == "nt"
+                    else (b"exec" if (stat.S_IMODE(st.st_mode) & 0o111) else b"noexec")
+                )
+                _hash_snapshot_field(hasher, b"file", rel_bytes)
+                _hash_snapshot_field(hasher, b"mode", mode_tag)
+                _hash_snapshot_field(hasher, b"size", str(file_bytes).encode("ascii"))
+                _hash_snapshot_field(hasher, b"sha256", file_sha.encode("ascii"))
+            else:
+                raise WorkspaceError(
+                    f"Unsupported special file in worktree '{redact_text(rel_posix)}'; "
+                    "refusing snapshot."
+                )
+
+        return WorktreeSnapshot(
+            task_id=safe_id,
+            repo_root=str(repo_root),
+            worktree_path=str(resolved_wt),
+            branch=current_branch,
+            head_commit_sha=head_sha,
+            fingerprint=hasher.hexdigest(),
+            ignored_policy=WORKTREE_IGNORED_POLICY,
+            entry_count=len(entries),
+            total_bytes=total_bytes,
+            ignored_entry_count=ignored_entry_count,
         )
 
     def remove(self, task_id: str) -> WorkspaceInfo:

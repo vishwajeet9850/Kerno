@@ -69,10 +69,12 @@ from kerno.verify import (
 )
 from kerno.workspace import (
     MAX_PATCH_BYTES,
+    WORKTREE_IGNORED_POLICY,
     GitWorktreeManager,
     PatchApplyResult,
     PatchCheckResult,
     WorkspaceInfo,
+    WorktreeSnapshot,
     validate_task_id,
 )
 
@@ -84,6 +86,7 @@ __all__ = [
     "MAX_PATCH_BYTES",
     "MAX_VERIFY_OUTPUT_BYTES",
     "TERMINAL_STATES",
+    "WORKTREE_IGNORED_POLICY",
     "AgentResult",
     "AgentRole",
     "AnthropicProvider",
@@ -148,6 +151,7 @@ __all__ = [
     "WorkspaceInfo",
     "WorkspaceVerifyConfig",
     "WorkspaceVerifyResult",
+    "WorktreeSnapshot",
     "__version__",
     "configure_logging",
     "redact_text",

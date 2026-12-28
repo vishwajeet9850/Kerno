@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
@@ -34,6 +35,7 @@ MAX_VERIFICATION_OUTPUT_EXCERPT_BYTES = 4_096
 MAX_VERIFICATION_SUMMARY_BYTES = 2_048
 MAX_VERIFICATION_MESSAGE_BYTES = 1_024
 MAX_VERIFICATION_PAYLOAD_BYTES = 32_768
+_SHA256_LOWER_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _utf8_byte_len(text: str) -> int:
@@ -377,6 +379,8 @@ class VerificationResultPayload(BaseModel):
     user: str = Field(min_length=3)
     worktree_branch: str = Field(min_length=1)
     head_commit: str | None = None
+    worktree_fingerprint: str | None = None
+    worktree_ignored_policy: Literal["included"] | None = None
     passed: bool
     timed_out: bool
     total_duration_seconds: float = Field(ge=0.0)
@@ -391,8 +395,20 @@ class VerificationResultPayload(BaseModel):
     def _validate_summary_bytes(cls, value: str) -> str:
         return _check_text_bytes(value, "summary", MAX_VERIFICATION_SUMMARY_BYTES)
 
+    @field_validator("worktree_fingerprint")
+    @classmethod
+    def _validate_worktree_fingerprint(cls, value: str | None) -> str | None:
+        if value is not None and not _SHA256_LOWER_HEX_RE.match(value):
+            raise ValueError("worktree_fingerprint must be a 64-character lowercase hex SHA-256.")
+        return value
+
     @model_validator(mode="after")
     def _validate_aggregate_flags(self) -> VerificationResultPayload:
+        if (self.worktree_fingerprint is None) != (self.worktree_ignored_policy is None):
+            raise ValueError(
+                "worktree_fingerprint and worktree_ignored_policy must either both be set or "
+                "both be None."
+            )
         expected_passed = all(c.status == "passed" for c in self.checks)
         if self.passed != expected_passed:
             raise ValueError(
