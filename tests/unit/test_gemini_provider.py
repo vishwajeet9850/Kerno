@@ -244,6 +244,12 @@ def test_execute_success_parses_result_and_usage_with_header_auth() -> None:
     assert set(schema["required"]) == {"role", "status", "summary", "artifacts", "findings"}
     assert schema["properties"]["artifacts"] == {"type": "array", "items": {"type": "string"}}
     assert schema["properties"]["findings"]["type"] == "array"
+    assert "proposed_patch" not in schema["required"]
+    patch_schema = schema["properties"]["proposed_patch"]["anyOf"]
+    assert patch_schema[0]["type"] == "object"
+    assert patch_schema[0]["additionalProperties"] is False
+    assert patch_schema[0]["required"] == ["unified_diff"]
+    assert patch_schema[1] == {"type": "null"}
     assert schema["properties"]["role"]["enum"] == [r.value for r in AgentRole]
     assert schema["properties"]["status"]["enum"] == [s.value for s in ResultStatus]
     assert response.request_id == "req-gem-001"
