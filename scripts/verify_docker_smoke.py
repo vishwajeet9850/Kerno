@@ -22,6 +22,7 @@ from kerno import (
     SQLiteTaskEventStore,
     VerificationCheck,
     VerificationSuiteConfig,
+    VerificationSuiteResult,
     WorkflowState,
 )
 from kerno.orchestrator import VERIFICATION_ACTOR
@@ -153,8 +154,14 @@ def _init_smoke_repo(git_exe: str, repo: Path, filename: str, test_source: str) 
     _run_checked(git_exe, ["config", "user.name", "Kerno Smoke"], cwd=repo)
     _run_checked(git_exe, ["config", "user.email", "smoke@example.invalid"], cwd=repo)
     (repo / ".gitignore").write_text(".kerno/\n", encoding="utf-8")
+    # Windows Docker Desktop bind mounts expose files as mode 0o100777 (executable),
+    # which triggers Ruff EXE002 on non-executable test modules unless ignored.
+    (repo / "pyproject.toml").write_text(
+        '[tool.ruff.lint]\nignore = ["EXE002"]\n',
+        encoding="utf-8",
+    )
     (repo / filename).write_text(test_source, encoding="utf-8")
-    _run_checked(git_exe, ["add", ".gitignore", filename], cwd=repo)
+    _run_checked(git_exe, ["add", ".gitignore", "pyproject.toml", filename], cwd=repo)
     _run_checked(git_exe, ["commit", "-m", "Add smoke test"], cwd=repo)
     return _run_checked(git_exe, ["rev-parse", "HEAD"], cwd=repo)
 
@@ -189,6 +196,23 @@ def _assert_worktree_unchanged(
 def _assert_no_sentinel(stdout: str, stderr: str) -> None:
     if FAIL_ENTRYPOINT_SENTINEL in stdout or FAIL_ENTRYPOINT_SENTINEL in stderr:
         raise RuntimeError("Failing default ENTRYPOINT ran instead of --entrypoint=python.")
+
+
+def _format_suite_report(suite: VerificationSuiteResult) -> str:
+    """Format every check's name, status, exit code, stdout, and stderr for diagnostics."""
+    lines = [
+        f"suite summary: passed={suite.passed} timed_out={suite.timed_out} "
+        f"passed_count={suite.checks_passed} failed_count={suite.checks_failed} "
+        f"timed_out_count={suite.checks_timed_out} skipped_count={suite.checks_skipped} "
+        f"user={suite.user!r} message={suite.message!r}"
+    ]
+    for check_res in suite.checks:
+        lines.append(
+            f"  - check={check_res.check.value} status={check_res.status} "
+            f"exit_code={check_res.exit_code} "
+            f"stdout={check_res.stdout!r} stderr={check_res.stderr!r}"
+        )
+    return "\n".join(lines)
 
 
 def _advance_to_verifying(orchestrator: Orchestrator, task_id: str, title: str) -> None:
@@ -255,11 +279,7 @@ def run_smoke(image: str) -> None:
             or pos_suite.checks_timed_out != 0
             or pos_suite.checks_skipped != 0
         ):
-            raise RuntimeError(
-                f"Positive verify_suite failed (passed={pos_suite.passed}, "
-                f"timed_out={pos_suite.timed_out}, passed_count={pos_suite.checks_passed}, "
-                f"failed_count={pos_suite.checks_failed}): {pos_suite.message}"
-            )
+            raise RuntimeError(f"Positive verify_suite failed:\n{_format_suite_report(pos_suite)}")
         if pos_suite.user != "65534:65534":
             raise RuntimeError(f"Unexpected container user recorded: {pos_suite.user!r}")
         if [c.check for c in pos_suite.checks] != list(DEFAULT_VERIFY_CHECKS):
@@ -328,9 +348,8 @@ def run_smoke(image: str) -> None:
             or neg_suite.checks_skipped != 0
         ):
             raise RuntimeError(
-                f"Negative verify_suite returned unexpected summary (passed={neg_suite.passed}, "
-                f"timed_out={neg_suite.timed_out}, passed_count={neg_suite.checks_passed}, "
-                f"failed_count={neg_suite.checks_failed}): {neg_suite.message}"
+                "Negative verify_suite returned unexpected summary:\n"
+                f"{_format_suite_report(neg_suite)}"
             )
         neg_by_check = {c.check: c for c in neg_suite.checks}
         for check_res in neg_suite.checks:
