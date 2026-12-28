@@ -11,8 +11,14 @@ from pathlib import Path
 from typing import Any
 
 from kerno.config import Settings
-from kerno.errors import KernoError
-from kerno.models import AgentResult, AgentRole, ResultStatus, WorkflowState
+from kerno.errors import InvalidStateTransitionError, KernoError
+from kerno.models import (
+    AgentResult,
+    AgentRole,
+    ResultStatus,
+    VerificationCheck,
+    WorkflowState,
+)
 from kerno.orchestrator import Orchestrator
 from kerno.providers.anthropic import AnthropicProvider
 from kerno.providers.base import RetryPolicy
@@ -22,6 +28,7 @@ from kerno.providers.openai import OpenAIProvider
 from kerno.security import configure_logging, redact_text
 from kerno.storage.sqlite import SQLiteTaskEventStore
 from kerno.verify import (
+    DEFAULT_VERIFY_CHECKS,
     DEFAULT_VERIFY_CPUS,
     DEFAULT_VERIFY_MEMORY,
     DEFAULT_VERIFY_PIDS_LIMIT,
@@ -29,9 +36,97 @@ from kerno.verify import (
     DEFAULT_VERIFY_TMPFS_MB,
     DEFAULT_VERIFY_USER,
     DockerVerifier,
+    VerificationSuiteConfig,
     WorkspaceVerifyConfig,
 )
 from kerno.workspace import GitWorktreeManager
+
+
+def _add_verify_options(sub_p: argparse.ArgumentParser) -> None:
+    """Register shared fixed-check Docker verification flags on a subparser."""
+    sub_p.add_argument("task_id", help="Validated task identifier.")
+    sub_p.add_argument(
+        "--image",
+        required=True,
+        help="Explicitly identified pre-built local Docker image (never pulled automatically).",
+    )
+    sub_p.add_argument(
+        "--check",
+        choices=[c.value for c in VerificationCheck],
+        action="append",
+        default=None,
+        help=(
+            "Fixed verification check to run (repeatable; defaults to all suite checks when "
+            "running verify_suite)."
+        ),
+    )
+    sub_p.add_argument(
+        "--fail-fast",
+        action="store_true",
+        help="Stop launching remaining suite checks after the first failure or timeout.",
+    )
+    sub_p.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_VERIFY_TIMEOUT_SECONDS,
+        help=f"Wall-clock timeout in seconds (default {DEFAULT_VERIFY_TIMEOUT_SECONDS}).",
+    )
+    sub_p.add_argument(
+        "--cpus",
+        type=float,
+        default=DEFAULT_VERIFY_CPUS,
+        help=f"Container CPU limit (default {DEFAULT_VERIFY_CPUS}).",
+    )
+    sub_p.add_argument(
+        "--memory",
+        default=DEFAULT_VERIFY_MEMORY,
+        help=f"Container memory and swap limit (default {DEFAULT_VERIFY_MEMORY}).",
+    )
+    sub_p.add_argument(
+        "--pids-limit",
+        type=int,
+        default=DEFAULT_VERIFY_PIDS_LIMIT,
+        help=f"Container process limit (default {DEFAULT_VERIFY_PIDS_LIMIT}).",
+    )
+    sub_p.add_argument(
+        "--tmpfs-mb",
+        type=int,
+        default=DEFAULT_VERIFY_TMPFS_MB,
+        help=f"Bounded writable /tmp tmpfs size in MiB (default {DEFAULT_VERIFY_TMPFS_MB}).",
+    )
+    sub_p.add_argument(
+        "--user",
+        default=DEFAULT_VERIFY_USER,
+        help=(
+            f"Explicit non-root numeric UID:GID for the container process "
+            f"(default {DEFAULT_VERIFY_USER})."
+        ),
+    )
+    sub_p.add_argument(
+        "--repo",
+        type=Path,
+        default=Path.cwd(),
+        help="Target repository root (defaults to current working directory).",
+    )
+
+
+def _build_verify_suite_config(args: argparse.Namespace) -> VerificationSuiteConfig:
+    checks = (
+        tuple(VerificationCheck(c) for c in args.check)
+        if args.check is not None
+        else DEFAULT_VERIFY_CHECKS
+    )
+    return VerificationSuiteConfig(
+        image=args.image,
+        timeout_seconds=args.timeout,
+        cpus=args.cpus,
+        memory=args.memory,
+        pids_limit=args.pids_limit,
+        tmpfs_mb=args.tmpfs_mb,
+        user=args.user,
+        checks=checks,
+        fail_fast=bool(args.fail_fast),
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -236,6 +331,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional task identifier; checks all tasks when omitted.",
     )
 
+    verify_task_p = task_sub.add_parser(
+        "verify",
+        help=(
+            "Run fixed Docker verification checks for a task in VERIFYING state "
+            "and record an immutable verification event."
+        ),
+    )
+    _add_verify_options(verify_task_p)
+
     # kerno workspace ...
     ws_parser = subparsers.add_parser(
         "workspace",
@@ -296,57 +400,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     verify_p = ws_sub.add_parser(
         "verify",
-        help="Run the fixed pytest suite inside a sandboxed local Docker container.",
-    )
-    verify_p.add_argument("task_id", help="Validated task identifier.")
-    verify_p.add_argument(
-        "--image",
-        required=True,
-        help="Explicitly identified pre-built local Docker image (never pulled automatically).",
-    )
-    verify_p.add_argument(
-        "--timeout",
-        type=float,
-        default=DEFAULT_VERIFY_TIMEOUT_SECONDS,
-        help=f"Wall-clock timeout in seconds (default {DEFAULT_VERIFY_TIMEOUT_SECONDS}).",
-    )
-    verify_p.add_argument(
-        "--cpus",
-        type=float,
-        default=DEFAULT_VERIFY_CPUS,
-        help=f"Container CPU limit (default {DEFAULT_VERIFY_CPUS}).",
-    )
-    verify_p.add_argument(
-        "--memory",
-        default=DEFAULT_VERIFY_MEMORY,
-        help=f"Container memory and swap limit (default {DEFAULT_VERIFY_MEMORY}).",
-    )
-    verify_p.add_argument(
-        "--pids-limit",
-        type=int,
-        default=DEFAULT_VERIFY_PIDS_LIMIT,
-        help=f"Container process limit (default {DEFAULT_VERIFY_PIDS_LIMIT}).",
-    )
-    verify_p.add_argument(
-        "--tmpfs-mb",
-        type=int,
-        default=DEFAULT_VERIFY_TMPFS_MB,
-        help=f"Bounded writable /tmp tmpfs size in MiB (default {DEFAULT_VERIFY_TMPFS_MB}).",
-    )
-    verify_p.add_argument(
-        "--user",
-        default=DEFAULT_VERIFY_USER,
         help=(
-            f"Explicit non-root numeric UID:GID for the container process "
-            f"(default {DEFAULT_VERIFY_USER})."
+            "Run fixed verification check(s) inside a sandboxed local Docker container "
+            "(defaults to single pytest check when --check/--fail-fast are omitted)."
         ),
     )
-    verify_p.add_argument(
-        "--repo",
-        type=Path,
-        default=Path.cwd(),
-        help="Target repository root (defaults to current working directory).",
-    )
+    _add_verify_options(verify_p)
 
     return parser
 
@@ -582,6 +641,55 @@ def _handle_task_command(
     raise ValueError(f"Unsupported task command: {cmd}")
 
 
+def _handle_task_verify(args: argparse.Namespace, settings: Settings) -> int:
+    is_memory = str(settings.db_path) == ":memory:"
+    orchestrator: Orchestrator | None = None
+    store: SQLiteTaskEventStore | None = None
+    orchestrator, store = _create_orchestrator(settings)
+    try:
+        task = orchestrator.get_task(args.task_id)
+        if task.state != WorkflowState.VERIFYING:
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.VERIFYING.value,
+                f"Task '{task.task_id}' must be in '{WorkflowState.VERIFYING.value}' state "
+                "before running verification.",
+            )
+        if not is_memory:
+            store.close()
+            store = None
+            orchestrator = None
+
+        suite_config = _build_verify_suite_config(args)
+        verifier = DockerVerifier(args.repo)
+        suite_result = verifier.verify_suite(args.task_id, suite_config)
+        event_payload = suite_result.to_event_payload()
+
+        if orchestrator is None or store is None:
+            orchestrator, store = _create_orchestrator(settings)
+        event = orchestrator.record_verification_result(
+            args.task_id,
+            event_payload,
+            expected_state=task.state,
+            expected_retry_count=task.retry_count,
+        )
+        _emit(
+            {
+                "verification": suite_result.model_dump(mode="json"),
+                "event": event.model_dump(mode="json"),
+                "task_state": task.state.value,
+            },
+            as_json=args.json_output,
+        )
+        return 0 if suite_result.passed else 1
+    except (KernoError, ValueError) as exc:
+        print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
+        return 1
+    finally:
+        if store is not None:
+            store.close()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point returning an integer exit code."""
     parser = _build_parser()
@@ -675,18 +783,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 0 if apply_result.applied else 1
             elif ws_cmd == "verify":
                 verifier = DockerVerifier(args.repo)
-                verify_config = WorkspaceVerifyConfig(
-                    image=args.image,
-                    timeout_seconds=args.timeout,
-                    cpus=args.cpus,
-                    memory=args.memory,
-                    pids_limit=args.pids_limit,
-                    tmpfs_mb=args.tmpfs_mb,
-                    user=args.user,
-                )
-                verify_result = verifier.verify(args.task_id, verify_config)
-                _emit(verify_result.model_dump(mode="json"), as_json=args.json_output)
-                return 0 if verify_result.passed else 1
+                if args.check is None and not args.fail_fast:
+                    verify_config = WorkspaceVerifyConfig(
+                        image=args.image,
+                        timeout_seconds=args.timeout,
+                        cpus=args.cpus,
+                        memory=args.memory,
+                        pids_limit=args.pids_limit,
+                        tmpfs_mb=args.tmpfs_mb,
+                        user=args.user,
+                    )
+                    verify_result = verifier.verify(args.task_id, verify_config)
+                    _emit(verify_result.model_dump(mode="json"), as_json=args.json_output)
+                    return 0 if verify_result.passed else 1
+                suite_config = _build_verify_suite_config(args)
+                suite_result = verifier.verify_suite(args.task_id, suite_config)
+                _emit(suite_result.model_dump(mode="json"), as_json=args.json_output)
+                return 0 if suite_result.passed else 1
             else:
                 raise ValueError(f"Unsupported workspace command: {ws_cmd}")
             _emit(info.model_dump(mode="json"), as_json=args.json_output)
@@ -694,6 +807,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         except (KernoError, ValueError) as exc:
             print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
             return 1
+
+    if args.command == "task" and args.task_command == "verify":
+        return _handle_task_verify(args, settings)
 
     if (
         args.command == "task"

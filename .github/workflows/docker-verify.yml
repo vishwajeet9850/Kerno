@@ -48,7 +48,7 @@ jobs:
           mkdir -p "$IMG_DIR"
           cat >"$IMG_DIR/Dockerfile" <<'EOF'
           FROM python:3.12-slim
-          RUN pip install --no-cache-dir "pytest>=8.3,<10.0"
+          RUN pip install --no-cache-dir "pytest>=8.3,<10.0" "ruff>=0.9,<1.0"
           ENTRYPOINT ["sh", "-c", "echo FAIL_ENTRYPOINT_SENTINEL >&2; exit 42"]
           EOF
           docker build --tag kerno-verify-smoke:ci "$IMG_DIR"

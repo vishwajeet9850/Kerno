@@ -37,6 +37,9 @@ from kerno.models import (
     TaskIntegrityReport,
     TaskRecord,
     TokenUsage,
+    VerificationCheck,
+    VerificationCheckEvidence,
+    VerificationResultPayload,
     WorkflowState,
 )
 from kerno.orchestrator import Orchestrator
@@ -55,8 +58,12 @@ from kerno.security import RedactingLogFilter, configure_logging, redact_text, r
 from kerno.state_machine import ALLOWED_TRANSITIONS, TERMINAL_STATES, WorkflowStateMachine
 from kerno.storage import SQLiteTaskEventStore, TaskEventStore
 from kerno.verify import (
+    DEFAULT_VERIFY_CHECKS,
     MAX_VERIFY_OUTPUT_BYTES,
     DockerVerifier,
+    VerificationCheckResult,
+    VerificationSuiteConfig,
+    VerificationSuiteResult,
     WorkspaceVerifyConfig,
     WorkspaceVerifyResult,
 )
@@ -73,6 +80,7 @@ __version__ = "0.1.0"
 
 __all__ = [
     "ALLOWED_TRANSITIONS",
+    "DEFAULT_VERIFY_CHECKS",
     "MAX_PATCH_BYTES",
     "MAX_VERIFY_OUTPUT_BYTES",
     "TERMINAL_STATES",
@@ -128,6 +136,12 @@ __all__ = [
     "TaskRecord",
     "TokenUsage",
     "TrustedLocalUserAuthorizer",
+    "VerificationCheck",
+    "VerificationCheckEvidence",
+    "VerificationCheckResult",
+    "VerificationResultPayload",
+    "VerificationSuiteConfig",
+    "VerificationSuiteResult",
     "WorkflowState",
     "WorkflowStateMachine",
     "WorkspaceError",
