@@ -57,6 +57,7 @@ WORKTREE_IGNORED_POLICY: Literal["included"] = "included"
 MAX_SNAPSHOT_ENTRIES = 50_000
 MAX_SNAPSHOT_BYTES = 512 * 1024 * 1024
 _SNAPSHOT_VERSION_HEADER = b"kerno-worktree-snapshot-v1\x00"
+_IGNORED_SNAPSHOT_VERSION_HEADER = b"kerno-ignored-snapshot-v1\x00"
 _READ_CHUNK_BYTES = 65_536
 _FORBIDDEN_GIT_MODES: dict[str, str] = {
     "120000": "symlink",
@@ -147,6 +148,47 @@ class PatchApplyResult(BaseModel):
     max_patch_bytes: int = Field(gt=0)
     checked: bool
     applied: bool
+    status_lines: list[str] = Field(default_factory=list)
+    message: str = Field(min_length=1)
+    details: str | None = None
+
+
+class PatchRevertCheckResult(BaseModel):
+    """Structured result of a read-only ``git apply --reverse --check`` operation."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    task_id: str = Field(min_length=1)
+    repo_root: str = Field(min_length=1)
+    worktree_path: str = Field(min_length=1)
+    branch: str = Field(min_length=1)
+    patch_bytes: int = Field(ge=0)
+    patch_sha256: str = Field(min_length=64, max_length=64)
+    expected_sha256: str = Field(min_length=64, max_length=64)
+    valid: bool
+    reverted: bool = False
+    message: str = Field(min_length=1)
+    details: str | None = None
+
+
+class PatchRevertResult(BaseModel):
+    """Structured result of reversing an exact SHA-256-verified patch in a task worktree."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    task_id: str = Field(min_length=1)
+    repo_root: str = Field(min_length=1)
+    worktree_path: str = Field(min_length=1)
+    branch: str = Field(min_length=1)
+    base_commit_sha: str = Field(min_length=1)
+    patch_bytes: int = Field(ge=0)
+    patch_sha256: str = Field(min_length=64, max_length=64)
+    expected_sha256: str = Field(min_length=64, max_length=64)
+    reverted_worktree_fingerprint: str = Field(min_length=64, max_length=64)
+    preserved_ignored_fingerprint: str = Field(min_length=64, max_length=64)
+    clean: bool
+    checked: bool
+    reverted: bool
     status_lines: list[str] = Field(default_factory=list)
     message: str = Field(min_length=1)
     details: str | None = None
@@ -858,6 +900,188 @@ class GitWorktreeManager:
             ignored_entry_count=ignored_entry_count,
         )
 
+    def _hash_entry_list(
+        self,
+        hasher: hashlib._Hash,
+        entries: list[tuple[bytes, str, Path, os.stat_result]],
+    ) -> int:
+        total_bytes = 0
+        for rel_bytes, rel_posix, entry_path, st in entries:
+            if stat.S_ISLNK(st.st_mode):
+                try:
+                    target = os.fsencode(os.readlink(entry_path))
+                except OSError as exc:
+                    raise WorkspaceError(
+                        f"Failed to read symlink '{redact_text(rel_posix)}': "
+                        f"{redact_text(str(exc))}"
+                    ) from exc
+                _hash_snapshot_field(hasher, b"symlink", rel_bytes)
+                _hash_snapshot_field(hasher, b"target", target)
+            elif stat.S_ISDIR(st.st_mode):
+                _hash_snapshot_field(hasher, b"dir", rel_bytes)
+            elif stat.S_ISREG(st.st_mode):
+                file_bytes, file_sha = self._hash_regular_file(
+                    entry_path,
+                    st,
+                    remaining_bytes=MAX_SNAPSHOT_BYTES - total_bytes,
+                )
+                total_bytes += file_bytes
+                mode_tag = (
+                    b"win"
+                    if os.name == "nt"
+                    else (b"exec" if (stat.S_IMODE(st.st_mode) & 0o111) else b"noexec")
+                )
+                _hash_snapshot_field(hasher, b"file", rel_bytes)
+                _hash_snapshot_field(hasher, b"mode", mode_tag)
+                _hash_snapshot_field(hasher, b"size", str(file_bytes).encode("ascii"))
+                _hash_snapshot_field(hasher, b"sha256", file_sha.encode("ascii"))
+            else:
+                raise WorkspaceError(
+                    f"Unsupported special file in worktree '{redact_text(rel_posix)}'; "
+                    "refusing snapshot."
+                )
+        return total_bytes
+
+    def ignored_fingerprint(
+        self,
+        task_id: str,
+        *,
+        exclude_paths: frozenset[str] = frozenset(),
+    ) -> str:
+        """Compute a deterministic SHA-256 hash of ignored entries (read-only).
+
+        Excludes normalized POSIX paths in ``exclude_paths`` so callers can prove
+        pre-existing ignored files untouched by a patch remain byte-for-byte intact
+        across ``git apply --reverse`` and crash recovery.
+        """
+        _safe_id, _repo_root, resolved_wt, _branch = self.require_registered_worktree(
+            task_id, operation="workspace ignored snapshot"
+        )
+        root_git_entry = resolved_wt / ".git"
+        if root_git_entry.is_symlink():
+            raise WorkspaceError(f"Refusing symlinked .git entry in worktree '{resolved_wt}'.")
+
+        status_proc = self._run_git_bytes(
+            [
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--untracked-files=all",
+                "--ignored=matching",
+            ],
+            cwd=resolved_wt,
+            input_bytes=b"",
+        )
+        if status_proc.returncode != 0:
+            detail = redact_text(
+                (status_proc.stderr or status_proc.stdout).decode("utf-8", errors="replace").strip()
+            )
+            raise WorkspaceError(
+                f"Git status failed during ignored snapshot (exit {status_proc.returncode}): "
+                f"{detail or 'unknown error'}"
+            )
+
+        collected_by_key: dict[bytes, tuple[bytes, str, Path, os.stat_result]] = {}
+
+        def _add_path(rel_posix: str) -> None:
+            normalized = rel_posix.rstrip("/")
+            if not normalized or normalized == ".git":
+                return
+            parts = tuple(normalized.split("/"))
+            if parts[0] == ".git" or any(part in {"", ".", ".."} for part in parts):
+                return
+            target_path = resolved_wt.joinpath(*parts)
+            try:
+                st = os.lstat(target_path)
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                raise WorkspaceError(
+                    f"Failed to stat ignored entry '{redact_text(normalized)}': "
+                    f"{redact_text(str(exc))}"
+                ) from exc
+
+            if normalized not in exclude_paths:
+                key = normalized.encode("utf-8", errors="surrogateescape")
+                if key not in collected_by_key:
+                    if len(collected_by_key) >= MAX_SNAPSHOT_ENTRIES:
+                        raise WorkspaceError(
+                            "Ignored snapshot exceeded maximum entry count of "
+                            f"{MAX_SNAPSHOT_ENTRIES}."
+                        )
+                    collected_by_key[key] = (key, normalized, target_path, st)
+
+            if stat.S_ISDIR(st.st_mode):
+                pending_dirs: list[tuple[Path, tuple[str, ...]]] = [(target_path, parts)]
+                while pending_dirs:
+                    cur_dir, cur_parts = pending_dirs.pop()
+                    try:
+                        with os.scandir(cur_dir) as it:
+                            for entry in it:
+                                child_parts = (*cur_parts, entry.name)
+                                if child_parts == (".git",):
+                                    continue
+                                child_rel = "/".join(child_parts)
+                                child_path = Path(entry.path)
+                                try:
+                                    child_st = os.lstat(child_path)
+                                except OSError as exc:
+                                    raise WorkspaceError(
+                                        f"Failed to stat ignored entry '{redact_text(entry.path)}':"
+                                        f" {redact_text(str(exc))}"
+                                    ) from exc
+                                if child_rel not in exclude_paths:
+                                    ckey = child_rel.encode("utf-8", errors="surrogateescape")
+                                    if ckey not in collected_by_key:
+                                        if len(collected_by_key) >= MAX_SNAPSHOT_ENTRIES:
+                                            raise WorkspaceError(
+                                                "Ignored snapshot exceeded maximum entry count of "
+                                                f"{MAX_SNAPSHOT_ENTRIES}."
+                                            )
+                                        collected_by_key[ckey] = (
+                                            ckey,
+                                            child_rel,
+                                            child_path,
+                                            child_st,
+                                        )
+                                if stat.S_ISDIR(child_st.st_mode):
+                                    pending_dirs.append((child_path, child_parts))
+                    except OSError as exc:
+                        raise WorkspaceError(
+                            f"Failed to scan ignored directory '{redact_text(str(cur_dir))}': "
+                            f"{redact_text(str(exc))}"
+                        ) from exc
+
+        for rec in status_proc.stdout.split(b"\x00"):
+            if rec.startswith(b"! "):
+                rel_text = rec[2:].decode("utf-8", errors="surrogateescape")
+                _add_path(rel_text)
+
+        excluded_ancestors: set[str] = set()
+        for excl in exclude_paths:
+            parts = excl.split("/")
+            for depth in range(1, len(parts)):
+                excluded_ancestors.add("/".join(parts[:depth]))
+
+        if excluded_ancestors:
+            kept_rels = {item[1] for item in collected_by_key.values()}
+            drop_keys = [
+                key
+                for key, (_k, rel_posix, _p, st) in collected_by_key.items()
+                if stat.S_ISDIR(st.st_mode)
+                and rel_posix in excluded_ancestors
+                and not any(other.startswith(f"{rel_posix}/") for other in kept_rels)
+            ]
+            for key in drop_keys:
+                del collected_by_key[key]
+
+        sorted_entries = sorted(collected_by_key.values(), key=lambda item: item[0])
+        hasher = hashlib.sha256()
+        hasher.update(_IGNORED_SNAPSHOT_VERSION_HEADER)
+        self._hash_entry_list(hasher, sorted_entries)
+        return hasher.hexdigest()
+
     def remove(self, task_id: str) -> WorkspaceInfo:
         """Safely remove a clean managed worktree (never force-removes or touches main)."""
         safe_id = validate_task_id(task_id)
@@ -1291,6 +1515,235 @@ class GitWorktreeManager:
             status_lines=status_lines,
             message=(
                 "Patch applied to the isolated task worktree (not committed, merged, or pushed)."
+            ),
+            details=None,
+        )
+
+    def revert_patch_check(
+        self,
+        task_id: str,
+        patch_path: Path | str,
+        *,
+        expected_sha256: str,
+        expected_worktree_fingerprint: str,
+        max_patch_bytes: int = MAX_PATCH_BYTES,
+    ) -> PatchRevertCheckResult:
+        """Read-only check verifying an exact applied patch can be reversed safely."""
+        normalized_expected = _validate_sha256_digest(expected_sha256)
+        normalized_fp = _validate_sha256_digest(expected_worktree_fingerprint)
+        snap = self.snapshot(task_id)
+        if not hmac.compare_digest(snap.fingerprint, normalized_fp):
+            raise WorkspaceError(
+                f"Worktree content/state fingerprint '{snap.fingerprint}' does not match "
+                f"expected applied-patch fingerprint '{normalized_fp}'; refusing to revert."
+            )
+        safe_id = snap.task_id
+        repo_root = Path(snap.repo_root)
+        resolved_wt = Path(snap.worktree_path)
+        current_branch = snap.branch
+
+        _resolved_patch, patch_data = _read_patch_bytes(patch_path, max_bytes=max_patch_bytes)
+        actual_sha256 = hashlib.sha256(patch_data).hexdigest()
+        if not hmac.compare_digest(actual_sha256, normalized_expected):
+            raise WorkspaceError(
+                f"Patch SHA-256 mismatch: expected '{normalized_expected}', "
+                f"got '{actual_sha256}'; refusing to revert."
+            )
+        if not patch_data.strip():
+            return PatchRevertCheckResult(
+                task_id=safe_id,
+                repo_root=str(repo_root),
+                worktree_path=str(resolved_wt),
+                branch=current_branch,
+                patch_bytes=len(patch_data),
+                patch_sha256=actual_sha256,
+                expected_sha256=normalized_expected,
+                valid=False,
+                reverted=False,
+                message="Patch is empty; nothing to reverse.",
+                details=None,
+            )
+
+        check_proc = self._run_git_bytes(
+            ["apply", "--reverse", "--check", "-"],
+            cwd=resolved_wt,
+            input_bytes=patch_data,
+        )
+        if check_proc.returncode != 0:
+            raw_detail = (
+                (check_proc.stderr or check_proc.stdout).decode("utf-8", errors="replace").strip()
+            )
+            detail = (
+                redact_text(raw_detail)
+                or f"git apply --reverse --check exited with status {check_proc.returncode}"
+            )
+            return PatchRevertCheckResult(
+                task_id=safe_id,
+                repo_root=str(repo_root),
+                worktree_path=str(resolved_wt),
+                branch=current_branch,
+                patch_bytes=len(patch_data),
+                patch_sha256=actual_sha256,
+                expected_sha256=normalized_expected,
+                valid=False,
+                reverted=False,
+                message="Patch failed git apply --reverse --check (read-only; nothing changed).",
+                details=detail,
+            )
+
+        forbidden_entries = self._inspect_patch_forbidden_modes(resolved_wt, patch_data)
+        if forbidden_entries:
+            return PatchRevertCheckResult(
+                task_id=safe_id,
+                repo_root=str(repo_root),
+                worktree_path=str(resolved_wt),
+                branch=current_branch,
+                patch_bytes=len(patch_data),
+                patch_sha256=actual_sha256,
+                expected_sha256=normalized_expected,
+                valid=False,
+                reverted=False,
+                message=(
+                    "Patch touches forbidden Git entry mode(s) "
+                    "(symlink 120000 / submodule 160000); refusing to revert."
+                ),
+                details=redact_text("; ".join(forbidden_entries)),
+            )
+
+        return PatchRevertCheckResult(
+            task_id=safe_id,
+            repo_root=str(repo_root),
+            worktree_path=str(resolved_wt),
+            branch=current_branch,
+            patch_bytes=len(patch_data),
+            patch_sha256=actual_sha256,
+            expected_sha256=normalized_expected,
+            valid=True,
+            reverted=False,
+            message="Patch passed git apply --reverse --check (read-only; nothing changed).",
+            details=None,
+        )
+
+    def revert_patch(
+        self,
+        task_id: str,
+        patch_path: Path | str,
+        *,
+        expected_sha256: str,
+        expected_worktree_fingerprint: str,
+        expected_preserved_ignored_fingerprint: str,
+        exclude_ignored_paths: frozenset[str] = frozenset(),
+        max_patch_bytes: int = MAX_PATCH_BYTES,
+    ) -> PatchRevertResult:
+        """Reverse an exact SHA-256-verified patch without using ``reset --hard`` or ``clean``.
+
+        Verifies the live worktree snapshot matches ``expected_worktree_fingerprint``
+        immediately before running ``git apply --reverse -``, and confirms after
+        reversal that the worktree is clean at the same branch/HEAD and that all
+        pre-existing ignored entries outside ``exclude_ignored_paths`` are unchanged.
+        """
+        normalized_expected = _validate_sha256_digest(expected_sha256)
+        normalized_fp = _validate_sha256_digest(expected_worktree_fingerprint)
+        normalized_ignored_fp = _validate_sha256_digest(expected_preserved_ignored_fingerprint)
+        snap_before = self.snapshot(task_id)
+        if not hmac.compare_digest(snap_before.fingerprint, normalized_fp):
+            raise WorkspaceError(
+                f"Worktree content/state fingerprint '{snap_before.fingerprint}' does not match "
+                f"expected applied-patch fingerprint '{normalized_fp}'; refusing to revert."
+            )
+        safe_id = snap_before.task_id
+        repo_root = Path(snap_before.repo_root)
+        resolved_wt = Path(snap_before.worktree_path)
+        current_branch = snap_before.branch
+        base_sha = snap_before.head_commit_sha
+
+        _resolved_patch, patch_data = _read_patch_bytes(patch_path, max_bytes=max_patch_bytes)
+        actual_sha256 = hashlib.sha256(patch_data).hexdigest()
+        if not hmac.compare_digest(actual_sha256, normalized_expected):
+            raise WorkspaceError(
+                f"Patch SHA-256 mismatch: expected '{normalized_expected}', "
+                f"got '{actual_sha256}'; refusing to revert."
+            )
+
+        ignored_before = self.ignored_fingerprint(safe_id, exclude_paths=exclude_ignored_paths)
+        if not hmac.compare_digest(ignored_before, normalized_ignored_fp):
+            raise WorkspaceError(
+                "Pre-existing ignored files changed before patch reversal; refusing to revert."
+            )
+
+        check_proc = self._run_git_bytes(
+            ["apply", "--reverse", "--check", "-"],
+            cwd=resolved_wt,
+            input_bytes=patch_data,
+        )
+        if check_proc.returncode != 0:
+            raw_detail = (
+                (check_proc.stderr or check_proc.stdout).decode("utf-8", errors="replace").strip()
+            )
+            detail = (
+                redact_text(raw_detail)
+                or f"git apply --reverse --check exited with status {check_proc.returncode}"
+            )
+            raise WorkspaceError(f"Patch failed git apply --reverse --check: {detail}")
+
+        forbidden_entries = self._inspect_patch_forbidden_modes(resolved_wt, patch_data)
+        if forbidden_entries:
+            raise WorkspaceError(
+                "Patch touches forbidden Git entry mode(s) (symlink 120000 / submodule 160000): "
+                f"{redact_text('; '.join(forbidden_entries))}"
+            )
+
+        rev_proc = self._run_git_bytes(
+            ["apply", "--reverse", "-"],
+            cwd=resolved_wt,
+            input_bytes=patch_data,
+        )
+        status_lines = self._status_lines(resolved_wt)
+        if rev_proc.returncode != 0:
+            raw_detail = (
+                (rev_proc.stderr or rev_proc.stdout).decode("utf-8", errors="replace").strip()
+            )
+            detail = (
+                redact_text(raw_detail)
+                or f"git apply --reverse exited with status {rev_proc.returncode}"
+            )
+            raise WorkspaceError(f"Patch failed git apply --reverse: {detail}")
+
+        snap_after = self.snapshot(safe_id)
+        if snap_after.branch != current_branch or snap_after.head_commit_sha != base_sha:
+            raise WorkspaceError(
+                "Task worktree branch or HEAD changed unexpectedly during patch reversal."
+            )
+        if status_lines:
+            raise WorkspaceError(
+                "Task worktree is not clean after git apply --reverse; leaving contents intact "
+                f"for inspection (status entries: {len(status_lines)})."
+            )
+        ignored_after = self.ignored_fingerprint(safe_id, exclude_paths=exclude_ignored_paths)
+        if not hmac.compare_digest(ignored_after, normalized_ignored_fp):
+            raise WorkspaceError(
+                "Pre-existing ignored files changed unexpectedly during patch reversal; "
+                "halting retry transition."
+            )
+
+        return PatchRevertResult(
+            task_id=safe_id,
+            repo_root=str(repo_root),
+            worktree_path=str(resolved_wt),
+            branch=current_branch,
+            base_commit_sha=base_sha,
+            patch_bytes=len(patch_data),
+            patch_sha256=actual_sha256,
+            expected_sha256=normalized_expected,
+            reverted_worktree_fingerprint=snap_after.fingerprint,
+            preserved_ignored_fingerprint=ignored_after,
+            clean=True,
+            checked=True,
+            reverted=True,
+            status_lines=status_lines,
+            message=(
+                "Applied patch reversed cleanly in the isolated task worktree "
+                "(ignored files preserved; main untouched)."
             ),
             details=None,
         )

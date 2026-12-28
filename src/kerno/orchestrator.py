@@ -10,6 +10,7 @@ import logging
 import re
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
 
@@ -34,6 +35,8 @@ from kerno.models import (
     EventType,
     IntegrityIssue,
     PatchAppliedPayload,
+    PatchRevertedPayload,
+    PatchRevertRequestedPayload,
     ProposedPatch,
     ProviderConnectivityReport,
     ProviderFailureMetadata,
@@ -51,6 +54,8 @@ from kerno.models import (
     utc_now,
     validate_agent_result_limits,
     validate_patch_applied_payload_limits,
+    validate_patch_revert_requested_payload_limits,
+    validate_patch_reverted_payload_limits,
     validate_provider_request_limits,
     validate_verification_payload_limits,
 )
@@ -94,8 +99,10 @@ _APPROVAL_TARGETS: frozenset[WorkflowState] = frozenset(
 )
 
 PATCH_APPLIED_ACTOR = "workspace:git_apply"
+PATCH_REVERT_ACTOR = "workspace:git_revert"
 VERIFICATION_ACTOR = "verifier:docker"
 VERIFIED_APPROVAL_SCOPE = "verified_workspace_changes"
+VERIFIED_PATCH_RETRY_SCOPE = "verified_patch_retry"
 _WORKTREE_IGNORED_POLICY_INCLUDED = "included"
 _SHA256_LOWER_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -110,6 +117,25 @@ _AGENT_ACTOR_PREFIXES = (
     "openai:",
     "anthropic:",
 )
+
+
+@dataclass(frozen=True)
+class VerificationRetryContext:
+    """Validated DB-side context for explicit human retry preparation."""
+
+    task: TaskRecord
+    verification_event_id: str
+    patch_applied_event_id: str
+    source_event_id: str
+    source_request_id: str | None
+    unified_diff: str
+    patch_sha256: str
+    patch_bytes: int
+    worktree_branch: str
+    base_commit: str
+    expected_worktree_fingerprint: str
+    open_revert_request_event_id: str | None = None
+    expected_preserved_ignored_fingerprint: str | None = None
 
 
 class Orchestrator:
@@ -300,6 +326,12 @@ class Orchestrator:
         last_transition_ts = first.created_at
         latest_dev_patch: tuple[str, str | None, str | None, str | None] | None = None
         applied_patch_sources: set[str] = set()
+        prev_implementing_patch_applied: tuple[str, PatchAppliedPayload] | None = None
+        latest_failed_verification: tuple[str, VerificationResultPayload] | None = None
+        open_revert_request: tuple[str, PatchRevertRequestedPayload] | None = None
+        completed_revert: tuple[str, PatchRevertedPayload] | None = None
+        requested_revert_patch_ids: set[str] = set()
+        reverted_patch_ids: set[str] = set()
 
         for idx, event in enumerate(events[1:], start=1):
             if event.sequence_id is not None:
@@ -549,9 +581,68 @@ class Orchestrator:
                                 sequence_id=event.sequence_id,
                             )
                         )
+                if (
+                    event.event_type == EventType.STATE_TRANSITIONED
+                    and event.from_state == WorkflowState.VERIFYING
+                    and event.to_state == WorkflowState.IMPLEMENTING
+                    and event.payload.get("retry_scope") == VERIFIED_PATCH_RETRY_SCOPE
+                ):
+                    if completed_revert is None:
+                        issues.append(
+                            IntegrityIssue(
+                                code="patch_revert_invalid",
+                                field="payload",
+                                message=(
+                                    "verified_patch_retry transition requires a preceding "
+                                    "workspace.patch_reverted event in the same VERIFYING episode."
+                                ),
+                                event_id=event.event_id,
+                                sequence_id=event.sequence_id,
+                            )
+                        )
+                    else:
+                        rev_id, rev_payload = completed_revert
+                        if (
+                            event.payload.get("patch_reverted_event_id") != rev_id
+                            or event.payload.get("revert_requested_event_id")
+                            != rev_payload.revert_requested_event_id
+                            or event.payload.get("patch_applied_event_id")
+                            != rev_payload.patch_applied_event_id
+                            or event.payload.get("source_event_id") != rev_payload.source_event_id
+                            or event.payload.get("verification_event_id")
+                            != rev_payload.verification_event_id
+                            or event.payload.get("reverted_worktree_fingerprint")
+                            != rev_payload.reverted_worktree_fingerprint
+                        ):
+                            issues.append(
+                                IntegrityIssue(
+                                    code="patch_revert_invalid",
+                                    field="payload",
+                                    message=(
+                                        "verified_patch_retry transition metadata does not match "
+                                        "its preceding workspace.patch_reverted event."
+                                    ),
+                                    event_id=event.event_id,
+                                    sequence_id=event.sequence_id,
+                                )
+                            )
                 derived_state = event.to_state
                 if event.to_state == WorkflowState.IMPLEMENTING:
                     latest_dev_patch = None
+                    prev_implementing_patch_applied = None
+                    latest_failed_verification = None
+                    open_revert_request = None
+                    completed_revert = None
+                elif event.to_state == WorkflowState.VERIFYING:
+                    latest_failed_verification = None
+                    open_revert_request = None
+                    completed_revert = None
+                elif event.to_state == WorkflowState.PLANNING:
+                    latest_dev_patch = None
+                    prev_implementing_patch_applied = None
+                    latest_failed_verification = None
+                    open_revert_request = None
+                    completed_revert = None
                 if (
                     _same_tz_kind(event.created_at, last_transition_ts)
                     and event.created_at > last_transition_ts
@@ -566,6 +657,7 @@ class Orchestrator:
                 continue
             if self._is_developer_result_event(event):
                 latest_dev_patch = None
+                prev_implementing_patch_applied = None
                 if (
                     event.event_type == EventType.AGENT_RESULT_RECORDED
                     and event.from_state == WorkflowState.IMPLEMENTING
@@ -742,6 +834,278 @@ class Orchestrator:
                         )
                     else:
                         applied_patch_sources.add(parsed_patch_event.source_event_id)
+                        prev_implementing_patch_applied = (event.event_id, parsed_patch_event)
+            if event.event_type == EventType.PATCH_REVERT_REQUESTED:
+                if (
+                    event.from_state != WorkflowState.VERIFYING
+                    or event.to_state != WorkflowState.VERIFYING
+                ):
+                    issues.append(
+                        IntegrityIssue(
+                            code="patch_revert_invalid",
+                            field="state",
+                            message=(
+                                "workspace.patch_revert_requested must have "
+                                "from_state=VERIFYING and to_state=VERIFYING."
+                            ),
+                            expected="VERIFYING -> VERIFYING",
+                            actual=(
+                                f"{event.from_state.value if event.from_state else None} -> "
+                                f"{event.to_state.value if event.to_state else None}"
+                            ),
+                            event_id=event.event_id,
+                            sequence_id=event.sequence_id,
+                        )
+                    )
+                if event.actor != PATCH_REVERT_ACTOR:
+                    issues.append(
+                        IntegrityIssue(
+                            code="patch_revert_invalid",
+                            field="actor",
+                            message=(
+                                "workspace.patch_revert_requested actor must be "
+                                f"'{PATCH_REVERT_ACTOR}'."
+                            ),
+                            expected=PATCH_REVERT_ACTOR,
+                            actual=event.actor,
+                            event_id=event.event_id,
+                            sequence_id=event.sequence_id,
+                        )
+                    )
+                try:
+                    req_payload = PatchRevertRequestedPayload.model_validate(event.payload)
+                    validate_patch_revert_requested_payload_limits(req_payload)
+                except (ValidationError, ValueError) as exc:
+                    detail = (
+                        format_validation_error(exc)
+                        if isinstance(exc, ValidationError)
+                        else str(exc)
+                    )
+                    issues.append(
+                        IntegrityIssue(
+                            code="patch_revert_invalid",
+                            field="payload",
+                            message=(
+                                f"workspace.patch_revert_requested payload failed validation: "
+                                f"{detail}"
+                            ),
+                            event_id=event.event_id,
+                            sequence_id=event.sequence_id,
+                        )
+                    )
+                else:
+                    if (
+                        req_payload.patch_applied_event_id in requested_revert_patch_ids
+                        or req_payload.patch_applied_event_id in reverted_patch_ids
+                    ):
+                        issues.append(
+                            IntegrityIssue(
+                                code="patch_revert_invalid",
+                                field="payload",
+                                message=(
+                                    "Duplicate workspace.patch_revert_requested for "
+                                    "patch_applied_event_id."
+                                ),
+                                actual=req_payload.patch_applied_event_id,
+                                event_id=event.event_id,
+                                sequence_id=event.sequence_id,
+                            )
+                        )
+                    elif (
+                        prev_implementing_patch_applied is None
+                        or prev_implementing_patch_applied[0] != req_payload.patch_applied_event_id
+                    ):
+                        issues.append(
+                            IntegrityIssue(
+                                code="patch_revert_invalid",
+                                field="payload",
+                                message=(
+                                    "workspace.patch_revert_requested patch_applied_event_id does "
+                                    "not match the preceding IMPLEMENTING patch application."
+                                ),
+                                actual=req_payload.patch_applied_event_id,
+                                event_id=event.event_id,
+                                sequence_id=event.sequence_id,
+                            )
+                        )
+                    elif (
+                        latest_failed_verification is None
+                        or latest_failed_verification[0] != req_payload.verification_event_id
+                    ):
+                        issues.append(
+                            IntegrityIssue(
+                                code="patch_revert_invalid",
+                                field="payload",
+                                message=(
+                                    "workspace.patch_revert_requested verification_event_id does "
+                                    "not match the latest failed verification in this VERIFYING "
+                                    "episode."
+                                ),
+                                actual=req_payload.verification_event_id,
+                                event_id=event.event_id,
+                                sequence_id=event.sequence_id,
+                            )
+                        )
+                    else:
+                        applied_ev_data = prev_implementing_patch_applied[1]
+                        ver_ev_data = latest_failed_verification[1]
+                        if (
+                            req_payload.source_event_id != applied_ev_data.source_event_id
+                            or req_payload.source_request_id != applied_ev_data.source_request_id
+                            or not hmac.compare_digest(
+                                req_payload.patch_sha256, applied_ev_data.patch_sha256
+                            )
+                            or req_payload.patch_bytes != applied_ev_data.patch_bytes
+                            or req_payload.worktree_branch != applied_ev_data.worktree_branch
+                            or req_payload.base_commit != applied_ev_data.base_commit
+                            or not hmac.compare_digest(
+                                req_payload.expected_worktree_fingerprint,
+                                applied_ev_data.worktree_fingerprint,
+                            )
+                            or ver_ev_data.worktree_branch != applied_ev_data.worktree_branch
+                            or ver_ev_data.head_commit != applied_ev_data.base_commit
+                            or ver_ev_data.worktree_fingerprint
+                            != applied_ev_data.worktree_fingerprint
+                        ):
+                            issues.append(
+                                IntegrityIssue(
+                                    code="patch_revert_invalid",
+                                    field="payload",
+                                    message=(
+                                        "workspace.patch_revert_requested metadata disagrees with "
+                                        "the applied patch or failed verification record."
+                                    ),
+                                    event_id=event.event_id,
+                                    sequence_id=event.sequence_id,
+                                )
+                            )
+                        else:
+                            requested_revert_patch_ids.add(req_payload.patch_applied_event_id)
+                            open_revert_request = (event.event_id, req_payload)
+            if event.event_type == EventType.PATCH_REVERTED:
+                if (
+                    event.from_state != WorkflowState.VERIFYING
+                    or event.to_state != WorkflowState.VERIFYING
+                ):
+                    issues.append(
+                        IntegrityIssue(
+                            code="patch_revert_invalid",
+                            field="state",
+                            message=(
+                                "workspace.patch_reverted must have "
+                                "from_state=VERIFYING and to_state=VERIFYING."
+                            ),
+                            expected="VERIFYING -> VERIFYING",
+                            actual=(
+                                f"{event.from_state.value if event.from_state else None} -> "
+                                f"{event.to_state.value if event.to_state else None}"
+                            ),
+                            event_id=event.event_id,
+                            sequence_id=event.sequence_id,
+                        )
+                    )
+                if event.actor != PATCH_REVERT_ACTOR:
+                    issues.append(
+                        IntegrityIssue(
+                            code="patch_revert_invalid",
+                            field="actor",
+                            message=(
+                                f"workspace.patch_reverted actor must be '{PATCH_REVERT_ACTOR}'."
+                            ),
+                            expected=PATCH_REVERT_ACTOR,
+                            actual=event.actor,
+                            event_id=event.event_id,
+                            sequence_id=event.sequence_id,
+                        )
+                    )
+                try:
+                    rev_payload = PatchRevertedPayload.model_validate(event.payload)
+                    validate_patch_reverted_payload_limits(rev_payload)
+                except (ValidationError, ValueError) as exc:
+                    detail = (
+                        format_validation_error(exc)
+                        if isinstance(exc, ValidationError)
+                        else str(exc)
+                    )
+                    issues.append(
+                        IntegrityIssue(
+                            code="patch_revert_invalid",
+                            field="payload",
+                            message=f"workspace.patch_reverted payload failed validation: {detail}",
+                            event_id=event.event_id,
+                            sequence_id=event.sequence_id,
+                        )
+                    )
+                else:
+                    if rev_payload.patch_applied_event_id in reverted_patch_ids:
+                        issues.append(
+                            IntegrityIssue(
+                                code="patch_revert_invalid",
+                                field="payload",
+                                message=(
+                                    "Duplicate workspace.patch_reverted for patch_applied_event_id."
+                                ),
+                                actual=rev_payload.patch_applied_event_id,
+                                event_id=event.event_id,
+                                sequence_id=event.sequence_id,
+                            )
+                        )
+                    elif (
+                        open_revert_request is None
+                        or open_revert_request[0] != rev_payload.revert_requested_event_id
+                    ):
+                        issues.append(
+                            IntegrityIssue(
+                                code="patch_revert_invalid",
+                                field="payload",
+                                message=(
+                                    "workspace.patch_reverted requires a matching open "
+                                    "workspace.patch_revert_requested in the same VERIFYING "
+                                    "episode."
+                                ),
+                                actual=rev_payload.revert_requested_event_id,
+                                event_id=event.event_id,
+                                sequence_id=event.sequence_id,
+                            )
+                        )
+                    else:
+                        req_ev_data = open_revert_request[1]
+                        if (
+                            latest_failed_verification is None
+                            or latest_failed_verification[0] != rev_payload.verification_event_id
+                            or rev_payload.patch_applied_event_id
+                            != req_ev_data.patch_applied_event_id
+                            or rev_payload.source_event_id != req_ev_data.source_event_id
+                            or rev_payload.source_request_id != req_ev_data.source_request_id
+                            or rev_payload.verification_event_id
+                            != req_ev_data.verification_event_id
+                            or not hmac.compare_digest(
+                                rev_payload.patch_sha256, req_ev_data.patch_sha256
+                            )
+                            or rev_payload.patch_bytes != req_ev_data.patch_bytes
+                            or rev_payload.worktree_branch != req_ev_data.worktree_branch
+                            or rev_payload.base_commit != req_ev_data.base_commit
+                            or not hmac.compare_digest(
+                                rev_payload.preserved_ignored_fingerprint,
+                                req_ev_data.expected_preserved_ignored_fingerprint,
+                            )
+                        ):
+                            issues.append(
+                                IntegrityIssue(
+                                    code="patch_revert_invalid",
+                                    field="payload",
+                                    message=(
+                                        "workspace.patch_reverted metadata disagrees with its "
+                                        "workspace.patch_revert_requested intent event."
+                                    ),
+                                    event_id=event.event_id,
+                                    sequence_id=event.sequence_id,
+                                )
+                            )
+                        else:
+                            reverted_patch_ids.add(rev_payload.patch_applied_event_id)
+                            open_revert_request = None
+                            completed_revert = (event.event_id, rev_payload)
             if event.event_type == EventType.VERIFICATION_RECORDED:
                 if (
                     event.from_state != WorkflowState.VERIFYING
@@ -785,6 +1149,7 @@ class Orchestrator:
                     parsed_verification = VerificationResultPayload.model_validate(event.payload)
                     validate_verification_payload_limits(parsed_verification)
                 except (ValidationError, ValueError) as exc:
+                    latest_failed_verification = None
                     detail = (
                         format_validation_error(exc)
                         if isinstance(exc, ValidationError)
@@ -799,6 +1164,17 @@ class Orchestrator:
                             sequence_id=event.sequence_id,
                         )
                     )
+                else:
+                    if (
+                        (not parsed_verification.passed or parsed_verification.timed_out)
+                        and parsed_verification.head_commit is not None
+                        and parsed_verification.worktree_fingerprint is not None
+                        and parsed_verification.worktree_ignored_policy
+                        == _WORKTREE_IGNORED_POLICY_INCLUDED
+                    ):
+                        latest_failed_verification = (event.event_id, parsed_verification)
+                    else:
+                        latest_failed_verification = None
             if derived_state is not None and (
                 event.from_state != derived_state or event.to_state != derived_state
             ):
@@ -1003,6 +1379,12 @@ class Orchestrator:
                 to_state.value,
                 "Verified workspace approval events must be created via "
                 "request_verified_approval, approve_verified_changes, or reject_verified_changes.",
+            )
+        if payload and payload.get("retry_scope") == VERIFIED_PATCH_RETRY_SCOPE:
+            raise InvalidStateTransitionError(
+                task.state.value,
+                to_state.value,
+                "Verified patch retry transitions must be created via complete_verification_retry.",
             )
         if task.state == WorkflowState.AWAITING_APPROVAL:
             if to_state == WorkflowState.COMPLETED:
@@ -2007,6 +2389,542 @@ class Orchestrator:
             expected_state=expected_state,
             expected_retry_count=expected_retry_count,
         )
+
+    def _find_retry_episodes(
+        self,
+        history: list[TaskEvent],
+    ) -> tuple[list[TaskEvent], list[TaskEvent]]:
+        """Return ``(preceding_implementing_events, current_verifying_events)``."""
+        transition_types = {
+            EventType.STATE_TRANSITIONED,
+            EventType.APPROVAL_GRANTED,
+            EventType.APPROVAL_REJECTED,
+            EventType.TASK_FAILED,
+        }
+        verifying_entry_idx: int | None = None
+        for idx in range(len(history) - 1, -1, -1):
+            ev = history[idx]
+            if ev.event_type in transition_types and ev.to_state == WorkflowState.VERIFYING:
+                verifying_entry_idx = idx
+                break
+        if verifying_entry_idx is None:
+            return [], []
+        impl_entry_idx: int | None = None
+        for idx in range(verifying_entry_idx - 1, -1, -1):
+            ev = history[idx]
+            if ev.event_type in transition_types and ev.to_state == WorkflowState.IMPLEMENTING:
+                impl_entry_idx = idx
+                break
+        if impl_entry_idx is None:
+            return [], history[verifying_entry_idx + 1 :]
+        impl_end_idx = verifying_entry_idx
+        for idx in range(impl_entry_idx + 1, verifying_entry_idx):
+            if history[idx].event_type in transition_types:
+                impl_end_idx = idx
+                break
+        return history[impl_entry_idx + 1 : impl_end_idx], history[verifying_entry_idx + 1 :]
+
+    def get_verification_retry_candidate(
+        self,
+        task_id: str,
+        *,
+        verification_event_id: str | None = None,
+        actor: str = AgentRole.HUMAN.value,
+    ) -> VerificationRetryContext:
+        """Validate DB preconditions for explicit retry preparation after failed verification.
+
+        Pure read-only orchestration validation (zero Git/filesystem access, zero mutations).
+        Supports resuming an open ``PATCH_REVERT_REQUESTED`` event in the current
+        ``VERIFYING`` episode if a prior attempt crashed or hit a concurrent CAS conflict.
+        """
+        task = self.get_task(task_id)
+        if task.state != WorkflowState.VERIFYING:
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.IMPLEMENTING.value,
+                "Retry preparation requires task state VERIFYING.",
+            )
+        self._validate_non_agent_requester(
+            actor,
+            task.state,
+            target_state=WorkflowState.IMPLEMENTING,
+            action="prepare verification retry",
+        )
+        # Fail closed immediately if retry budget is already exhausted.
+        self._state_machine.validate_transition(task, WorkflowState.IMPLEMENTING)
+
+        history = self.get_history(task_id)
+        impl_events, ver_events = self._find_retry_episodes(history)
+
+        verifications = [
+            ev for ev in ver_events if ev.event_type == EventType.VERIFICATION_RECORDED
+        ]
+        if not verifications:
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.IMPLEMENTING.value,
+                "No recorded verification event exists for the current VERIFYING episode.",
+            )
+        latest_ver = verifications[-1]
+        if verification_event_id is not None and latest_ver.event_id != verification_event_id:
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.IMPLEMENTING.value,
+                f"Verification event '{verification_event_id}' is stale or does not match the "
+                f"latest verification '{latest_ver.event_id}'.",
+            )
+        if (
+            latest_ver.actor != VERIFICATION_ACTOR
+            or latest_ver.from_state != WorkflowState.VERIFYING
+            or latest_ver.to_state != WorkflowState.VERIFYING
+        ):
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.IMPLEMENTING.value,
+                f"Verification event '{latest_ver.event_id}' has invalid actor or state metadata.",
+            )
+        try:
+            ver_payload = VerificationResultPayload.model_validate(latest_ver.payload)
+            validate_verification_payload_limits(ver_payload)
+        except (ValidationError, ValueError) as exc:
+            detail = format_validation_error(exc) if isinstance(exc, ValidationError) else str(exc)
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.IMPLEMENTING.value,
+                f"Latest verification event '{latest_ver.event_id}' payload is invalid: {detail}",
+            ) from exc
+        if ver_payload.passed and not ver_payload.timed_out:
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.IMPLEMENTING.value,
+                f"Latest verification event '{latest_ver.event_id}' passed; "
+                "prepare-retry only applies after a failed or timed-out verification.",
+            )
+        if (
+            ver_payload.head_commit is None
+            or ver_payload.worktree_fingerprint is None
+            or ver_payload.worktree_ignored_policy != _WORKTREE_IGNORED_POLICY_INCLUDED
+        ):
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.IMPLEMENTING.value,
+                "Failed verification event is missing head_commit, worktree_fingerprint, "
+                "or supported ignored-file policy.",
+            )
+
+        patch_applied_events = [
+            ev for ev in impl_events if ev.event_type == EventType.PATCH_APPLIED
+        ]
+        if not patch_applied_events:
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.IMPLEMENTING.value,
+                "No workspace.patch_applied event found in the preceding IMPLEMENTING episode.",
+            )
+        latest_applied = patch_applied_events[-1]
+        if (
+            latest_applied.actor != PATCH_APPLIED_ACTOR
+            or latest_applied.from_state != WorkflowState.IMPLEMENTING
+            or latest_applied.to_state != WorkflowState.IMPLEMENTING
+        ):
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.IMPLEMENTING.value,
+                f"Patch applied event '{latest_applied.event_id}' has invalid actor or state.",
+            )
+        try:
+            applied_payload = PatchAppliedPayload.model_validate(latest_applied.payload)
+            validate_patch_applied_payload_limits(applied_payload)
+        except (ValidationError, ValueError) as exc:
+            detail = format_validation_error(exc) if isinstance(exc, ValidationError) else str(exc)
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.IMPLEMENTING.value,
+                f"Patch applied event '{latest_applied.event_id}' payload is invalid: {detail}",
+            ) from exc
+
+        already_reverted = any(
+            ev.event_type == EventType.PATCH_REVERTED
+            and ev.payload.get("patch_applied_event_id") == latest_applied.event_id
+            for ev in history
+        )
+        if already_reverted:
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.IMPLEMENTING.value,
+                f"Patch applied event '{latest_applied.event_id}' has already been reverted.",
+            )
+
+        # Ensure no newer Developer result superseded the applied patch before verification.
+        dev_events = [ev for ev in impl_events if self._is_developer_result_event(ev)]
+        if not dev_events or dev_events[-1].event_id != applied_payload.source_event_id:
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.IMPLEMENTING.value,
+                f"Applied patch source event '{applied_payload.source_event_id}' does not match "
+                "the latest Developer result in the preceding IMPLEMENTING episode.",
+            )
+        source_event = dev_events[-1]
+        if (
+            source_event.event_type != EventType.AGENT_RESULT_RECORDED
+            or source_event.from_state != WorkflowState.IMPLEMENTING
+            or source_event.to_state != WorkflowState.IMPLEMENTING
+            or source_event.payload.get("role") != AgentRole.DEVELOPER.value
+            or source_event.payload.get("status") != ResultStatus.SUCCESS.value
+        ):
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.IMPLEMENTING.value,
+                f"Source Developer event '{source_event.event_id}' is not an accepted SUCCESS "
+                "result from IMPLEMENTING.",
+            )
+        source_req_raw = source_event.payload.get("request_id")
+        source_req_id = (
+            source_req_raw if isinstance(source_req_raw, str) and source_req_raw else None
+        )
+        if applied_payload.source_request_id != source_req_id:
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.IMPLEMENTING.value,
+                "Applied patch source_request_id does not match its source Developer event.",
+            )
+        raw_patch = source_event.payload.get("proposed_patch")
+        if not isinstance(raw_patch, dict):
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.IMPLEMENTING.value,
+                f"Source Developer event '{source_event.event_id}' is missing proposed_patch.",
+            )
+        recorded_sha = raw_patch.get("sha256")
+        raw_diff = raw_patch.get("unified_diff")
+        if (
+            not isinstance(recorded_sha, str)
+            or not _SHA256_LOWER_HEX_RE.match(recorded_sha)
+            or not isinstance(raw_diff, str)
+        ):
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.IMPLEMENTING.value,
+                f"Source Developer event '{source_event.event_id}' proposed_patch is invalid.",
+            )
+        actual_sha = hashlib.sha256(raw_diff.encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(actual_sha, recorded_sha) or not hmac.compare_digest(
+            actual_sha, applied_payload.patch_sha256
+        ):
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.IMPLEMENTING.value,
+                f"Stored patch bytes for '{source_event.event_id}' do not match pinned SHA-256 "
+                "(possible redaction or tampering); refusing to revert.",
+            )
+        actual_bytes = len(raw_diff.encode("utf-8"))
+        if actual_bytes != applied_payload.patch_bytes:
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.IMPLEMENTING.value,
+                f"Stored patch size ({actual_bytes}) does not match recorded patch_bytes "
+                f"({applied_payload.patch_bytes}).",
+            )
+        try:
+            parsed_patch = ProposedPatch.model_validate(raw_patch)
+        except (ValidationError, ValueError) as exc:
+            detail = format_validation_error(exc) if isinstance(exc, ValidationError) else str(exc)
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.IMPLEMENTING.value,
+                f"Source Developer patch failed validation: {detail}",
+            ) from exc
+
+        if (
+            ver_payload.worktree_branch != applied_payload.worktree_branch
+            or ver_payload.head_commit != applied_payload.base_commit
+            or not hmac.compare_digest(
+                ver_payload.worktree_fingerprint, applied_payload.worktree_fingerprint
+            )
+        ):
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.IMPLEMENTING.value,
+                "Failed verification worktree snapshot does not match the recorded "
+                "workspace.patch_applied snapshot; refusing to revert.",
+            )
+
+        revert_reqs = [ev for ev in ver_events if ev.event_type == EventType.PATCH_REVERT_REQUESTED]
+        if len(revert_reqs) > 1:
+            raise InvalidStateTransitionError(
+                task.state.value,
+                WorkflowState.IMPLEMENTING.value,
+                f"Multiple revert intent events ({len(revert_reqs)}) found in the current "
+                "VERIFYING episode; refusing to resume automatically.",
+            )
+        open_req_id: str | None = None
+        expected_ignored_fp: str | None = None
+        if revert_reqs:
+            latest_req = revert_reqs[-1]
+            if (
+                latest_req.actor != PATCH_REVERT_ACTOR
+                or latest_req.from_state != WorkflowState.VERIFYING
+                or latest_req.to_state != WorkflowState.VERIFYING
+            ):
+                raise InvalidStateTransitionError(
+                    task.state.value,
+                    WorkflowState.IMPLEMENTING.value,
+                    f"Existing revert intent event '{latest_req.event_id}' has invalid metadata.",
+                )
+            try:
+                req_payload = PatchRevertRequestedPayload.model_validate(latest_req.payload)
+                validate_patch_revert_requested_payload_limits(req_payload)
+            except (ValidationError, ValueError) as exc:
+                detail = (
+                    format_validation_error(exc) if isinstance(exc, ValidationError) else str(exc)
+                )
+                raise InvalidStateTransitionError(
+                    task.state.value,
+                    WorkflowState.IMPLEMENTING.value,
+                    f"Existing revert intent '{latest_req.event_id}' failed validation: {detail}",
+                ) from exc
+            if (
+                req_payload.patch_applied_event_id != latest_applied.event_id
+                or req_payload.source_event_id != source_event.event_id
+                or req_payload.source_request_id != source_req_id
+                or req_payload.verification_event_id != latest_ver.event_id
+                or not hmac.compare_digest(req_payload.patch_sha256, actual_sha)
+                or req_payload.patch_bytes != actual_bytes
+                or req_payload.worktree_branch != applied_payload.worktree_branch
+                or req_payload.base_commit != applied_payload.base_commit
+                or not hmac.compare_digest(
+                    req_payload.expected_worktree_fingerprint,
+                    applied_payload.worktree_fingerprint,
+                )
+            ):
+                raise InvalidStateTransitionError(
+                    task.state.value,
+                    WorkflowState.IMPLEMENTING.value,
+                    f"Open revert intent '{latest_req.event_id}' does not match the current "
+                    "applied patch or failed verification record.",
+                )
+            open_req_id = latest_req.event_id
+            expected_ignored_fp = req_payload.expected_preserved_ignored_fingerprint
+
+        return VerificationRetryContext(
+            task=task,
+            verification_event_id=latest_ver.event_id,
+            patch_applied_event_id=latest_applied.event_id,
+            source_event_id=source_event.event_id,
+            source_request_id=source_req_id,
+            unified_diff=parsed_patch.unified_diff,
+            patch_sha256=actual_sha,
+            patch_bytes=actual_bytes,
+            worktree_branch=applied_payload.worktree_branch,
+            base_commit=applied_payload.base_commit,
+            expected_worktree_fingerprint=applied_payload.worktree_fingerprint,
+            open_revert_request_event_id=open_req_id,
+            expected_preserved_ignored_fingerprint=expected_ignored_fp,
+        )
+
+    def record_patch_revert_requested(
+        self,
+        task_id: str,
+        payload: PatchRevertRequestedPayload,
+        *,
+        expected_state: WorkflowState,
+        expected_retry_count: int,
+    ) -> TaskEvent:
+        """Persist Phase-1 immutable intent ``PATCH_REVERT_REQUESTED`` with CAS."""
+        if expected_state != WorkflowState.VERIFYING:
+            raise InvalidStateTransitionError(
+                expected_state.value,
+                WorkflowState.IMPLEMENTING.value,
+                "Patch revert intent can only be recorded while task is in VERIFYING.",
+            )
+        raw_payload = (
+            payload.model_dump(mode="json")
+            if isinstance(payload, PatchRevertRequestedPayload)
+            else payload
+        )
+        validated = PatchRevertRequestedPayload.model_validate(raw_payload)
+        validate_patch_revert_requested_payload_limits(validated)
+        self._validate_non_agent_requester(
+            validated.requested_by,
+            expected_state,
+            target_state=WorkflowState.IMPLEMENTING,
+            action="prepare verification retry",
+        )
+        ctx = self.get_verification_retry_candidate(
+            task_id,
+            verification_event_id=validated.verification_event_id,
+            actor=validated.requested_by,
+        )
+        if ctx.task.state != expected_state or ctx.task.retry_count != expected_retry_count:
+            raise ConcurrentModificationError(
+                task_id,
+                expected_state=expected_state.value,
+                actual_state=ctx.task.state.value,
+                expected_retry_count=expected_retry_count,
+                actual_retry_count=ctx.task.retry_count,
+            )
+        if ctx.open_revert_request_event_id is not None:
+            raise InvalidStateTransitionError(
+                expected_state.value,
+                WorkflowState.IMPLEMENTING.value,
+                f"Revert intent '{ctx.open_revert_request_event_id}' is already open.",
+            )
+        if (
+            validated.patch_applied_event_id != ctx.patch_applied_event_id
+            or validated.source_event_id != ctx.source_event_id
+            or validated.source_request_id != ctx.source_request_id
+            or not hmac.compare_digest(validated.patch_sha256, ctx.patch_sha256)
+            or validated.patch_bytes != ctx.patch_bytes
+            or validated.worktree_branch != ctx.worktree_branch
+            or validated.base_commit != ctx.base_commit
+            or not hmac.compare_digest(
+                validated.expected_worktree_fingerprint,
+                ctx.expected_worktree_fingerprint,
+            )
+        ):
+            raise InvalidStateTransitionError(
+                expected_state.value,
+                WorkflowState.IMPLEMENTING.value,
+                "Patch revert intent metadata does not match validated retry context.",
+            )
+        event = TaskEvent(
+            event_id=self._new_event_id(),
+            task_id=task_id,
+            event_type=EventType.PATCH_REVERT_REQUESTED,
+            from_state=WorkflowState.VERIFYING,
+            to_state=WorkflowState.VERIFYING,
+            actor=PATCH_REVERT_ACTOR,
+            payload=redact_value(validated.model_dump(mode="json")),
+            created_at=utc_now(),
+        )
+        return self._store.append_event_if_task_matches(
+            event,
+            expected_state=expected_state,
+            expected_retry_count=expected_retry_count,
+        )
+
+    def complete_verification_retry(
+        self,
+        task_id: str,
+        payload: PatchRevertedPayload,
+        *,
+        expected_state: WorkflowState,
+        expected_retry_count: int,
+    ) -> tuple[TaskRecord, TaskEvent, TaskEvent]:
+        """Atomically record ``PATCH_REVERTED`` and transition ``VERIFYING -> IMPLEMENTING``.
+
+        Enforces ``max_retries``, increments ``retry_count`` through the state machine,
+        and preserves all prior Developer, patch-apply, and failed-verification events.
+        """
+        if expected_state != WorkflowState.VERIFYING:
+            raise InvalidStateTransitionError(
+                expected_state.value,
+                WorkflowState.IMPLEMENTING.value,
+                "Retry completion requires task state VERIFYING.",
+            )
+        raw_payload = (
+            payload.model_dump(mode="json")
+            if isinstance(payload, PatchRevertedPayload)
+            else payload
+        )
+        validated = PatchRevertedPayload.model_validate(raw_payload)
+        validate_patch_reverted_payload_limits(validated)
+        self._validate_non_agent_requester(
+            validated.requested_by,
+            expected_state,
+            target_state=WorkflowState.IMPLEMENTING,
+            action="prepare verification retry",
+        )
+        ctx = self.get_verification_retry_candidate(
+            task_id,
+            verification_event_id=validated.verification_event_id,
+            actor=validated.requested_by,
+        )
+        if ctx.task.state != expected_state or ctx.task.retry_count != expected_retry_count:
+            raise ConcurrentModificationError(
+                task_id,
+                expected_state=expected_state.value,
+                actual_state=ctx.task.state.value,
+                expected_retry_count=expected_retry_count,
+                actual_retry_count=ctx.task.retry_count,
+            )
+        if (
+            ctx.open_revert_request_event_id is None
+            or validated.revert_requested_event_id != ctx.open_revert_request_event_id
+            or ctx.expected_preserved_ignored_fingerprint is None
+        ):
+            raise InvalidStateTransitionError(
+                expected_state.value,
+                WorkflowState.IMPLEMENTING.value,
+                "Completing retry requires a matching open workspace.patch_revert_requested.",
+            )
+        if (
+            validated.patch_applied_event_id != ctx.patch_applied_event_id
+            or validated.source_event_id != ctx.source_event_id
+            or validated.source_request_id != ctx.source_request_id
+            or not hmac.compare_digest(validated.patch_sha256, ctx.patch_sha256)
+            or validated.patch_bytes != ctx.patch_bytes
+            or validated.worktree_branch != ctx.worktree_branch
+            or validated.base_commit != ctx.base_commit
+            or not hmac.compare_digest(
+                validated.preserved_ignored_fingerprint,
+                ctx.expected_preserved_ignored_fingerprint,
+            )
+        ):
+            raise InvalidStateTransitionError(
+                expected_state.value,
+                WorkflowState.IMPLEMENTING.value,
+                "Patch reverted metadata does not match its open revert intent event.",
+            )
+
+        next_retry_count = self._state_machine.validate_transition(
+            ctx.task, WorkflowState.IMPLEMENTING
+        )
+        now = utc_now()
+        reverted_event = TaskEvent(
+            event_id=self._new_event_id(),
+            task_id=task_id,
+            event_type=EventType.PATCH_REVERTED,
+            from_state=WorkflowState.VERIFYING,
+            to_state=WorkflowState.VERIFYING,
+            actor=PATCH_REVERT_ACTOR,
+            payload=redact_value(validated.model_dump(mode="json")),
+            created_at=now,
+        )
+        transition_payload = redact_value(
+            {
+                "retry_scope": VERIFIED_PATCH_RETRY_SCOPE,
+                "patch_reverted_event_id": reverted_event.event_id,
+                "revert_requested_event_id": validated.revert_requested_event_id,
+                "patch_applied_event_id": validated.patch_applied_event_id,
+                "source_event_id": validated.source_event_id,
+                "verification_event_id": validated.verification_event_id,
+                "reverted_worktree_fingerprint": validated.reverted_worktree_fingerprint,
+                "reason": validated.reason
+                or "Failed verification patch reverted cleanly; ready for replacement patch",
+                "retry_count": next_retry_count,
+            }
+        )
+        transition_event = TaskEvent(
+            event_id=self._new_event_id(),
+            task_id=task_id,
+            event_type=EventType.STATE_TRANSITIONED,
+            from_state=WorkflowState.VERIFYING,
+            to_state=WorkflowState.IMPLEMENTING,
+            actor=redact_text(validated.requested_by),
+            payload=transition_payload,
+            created_at=now,
+        )
+        persisted_task, persisted_events = self._store.transition_task_and_append_events(
+            task_id,
+            expected_state=expected_state,
+            expected_retry_count=expected_retry_count,
+            to_state=WorkflowState.IMPLEMENTING,
+            new_retry_count=next_retry_count,
+            updated_at=now,
+            events=[reverted_event, transition_event],
+        )
+        return persisted_task, persisted_events[0], persisted_events[1]
 
     def record_verification_result(
         self,
