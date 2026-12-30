@@ -40,6 +40,13 @@ MAX_PATCH_EVENT_ACTOR_BYTES = 256
 MAX_PATCH_EVENT_PAYLOAD_BYTES = 16_384
 MAX_PATCH_REVERT_REASON_BYTES = 1_024
 MAX_PATCH_REVERT_PAYLOAD_BYTES = 16_384
+# Milestone 2 Slice 8 bounded worktree diff & retry feedback limits (UTF-8 bytes).
+MAX_REVIEW_DIFF_BYTES = 16_384
+MAX_REVIEW_DIFF_FILES_COUNT = 64
+MAX_REVIEW_DIFF_FILE_PATH_BYTES = 512
+MAX_REVIEW_DIFF_FILES_TOTAL_BYTES = 8_192
+MAX_RETRY_REVIEW_FEEDBACK_BYTES = 8_192
+MAX_RETRY_VERIFICATION_FEEDBACK_BYTES = 12_288
 
 # Milestone 2 Slice 5 deterministic verification payload limits, in UTF-8 bytes.
 MAX_VERIFICATION_CHECKS_COUNT = 16
@@ -1081,6 +1088,58 @@ def validate_patch_reverted_payload_limits(payload: PatchRevertedPayload) -> Non
         "patch reverted payload",
         MAX_PATCH_REVERT_PAYLOAD_BYTES,
     )
+
+
+class WorktreeDiffContext(BaseModel):
+    """Plain validated worktree diff data passed from CLI/workspace into Orchestrator."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    branch: str = Field(min_length=1, max_length=256)
+    head_commit: str = Field(min_length=1, max_length=64)
+    worktree_fingerprint: str
+    worktree_ignored_policy: Literal["included"] = "included"
+    diff_text: str = ""
+    truncated: bool = False
+    untracked_files: list[str] = Field(default_factory=list)
+    untracked_truncated: bool = False
+
+    @field_validator("worktree_fingerprint")
+    @classmethod
+    def _validate_worktree_fingerprint(cls, value: str) -> str:
+        if not _SHA256_LOWER_HEX_RE.match(value):
+            raise ValueError("worktree_fingerprint must be a 64-character lowercase hex SHA-256.")
+        return value
+
+    @field_validator("diff_text")
+    @classmethod
+    def _validate_diff_text_bytes(cls, value: str) -> str:
+        return _check_text_bytes(value, "diff_text", MAX_REVIEW_DIFF_BYTES)
+
+    @field_validator("untracked_files")
+    @classmethod
+    def _validate_untracked_files_bytes(cls, value: list[str]) -> list[str]:
+        return _check_str_list_bytes(
+            value,
+            "untracked_files",
+            max_count=MAX_REVIEW_DIFF_FILES_COUNT,
+            max_item_bytes=MAX_REVIEW_DIFF_FILE_PATH_BYTES,
+            max_total_bytes=MAX_REVIEW_DIFF_FILES_TOTAL_BYTES,
+        )
+
+
+def validate_worktree_diff_context_limits(context: WorktreeDiffContext) -> None:
+    """Enforce UTF-8 byte limits on a ``WorktreeDiffContext`` (including ``model_construct``)."""
+    _check_text_bytes(context.diff_text, "diff_text", MAX_REVIEW_DIFF_BYTES)
+    _check_str_list_bytes(
+        context.untracked_files,
+        "untracked_files",
+        max_count=MAX_REVIEW_DIFF_FILES_COUNT,
+        max_item_bytes=MAX_REVIEW_DIFF_FILE_PATH_BYTES,
+        max_total_bytes=MAX_REVIEW_DIFF_FILES_TOTAL_BYTES,
+    )
+    if not _SHA256_LOWER_HEX_RE.match(context.worktree_fingerprint):
+        raise ValueError("worktree_fingerprint must be a 64-character lowercase hex SHA-256.")
 
 
 class AgentResult(BaseModel):

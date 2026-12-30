@@ -24,11 +24,18 @@ import subprocess
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from kerno.errors import WorkspaceError
+from kerno.models import (
+    MAX_REVIEW_DIFF_BYTES,
+    MAX_REVIEW_DIFF_FILE_PATH_BYTES,
+    MAX_REVIEW_DIFF_FILES_COUNT,
+    MAX_REVIEW_DIFF_FILES_TOTAL_BYTES,
+    WorktreeDiffContext,
+)
 from kerno.security import redact_text
 
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -56,6 +63,102 @@ MAX_PATCH_BYTES = 1_048_576
 WORKTREE_IGNORED_POLICY: Literal["included"] = "included"
 MAX_SNAPSHOT_ENTRIES = 50_000
 MAX_SNAPSHOT_BYTES = 512 * 1024 * 1024
+# Maximum untracked file size read whole for secret redaction before diff truncation.
+MAX_UNTRACKED_REDACT_READ_BYTES = 262_144
+_MIN_ENV_SECRET_LEN = 8
+_MIN_SENSITIVE_BOUNDARY_LEN = 4
+_MAX_ENV_SCAN_FILES = 32
+_MAX_ENV_TOTAL_BYTES = 1_048_576
+_ENV_IGNORED_PATHSPECS: tuple[str, ...] = (
+    ":(glob,icase)**/.env",
+    ":(glob,icase)**/.env.*",
+    ":(glob,icase)**/.env/**",
+    ":(glob,icase)**/.env.*/**",
+)
+_SENSITIVE_ENV_KEY_TOKENS: frozenset[str] = frozenset(
+    {
+        "secret",
+        "secrets",
+        "password",
+        "passwd",
+        "passphrase",
+        "passcode",
+        "pass",
+        "pwd",
+        "token",
+        "apikey",
+        "credential",
+        "credentials",
+        "pin",
+        "otp",
+        "totp",
+        "cvv",
+        "cvc",
+        "passkey",
+        "auth",
+        "authorization",
+        "bearer",
+        "cookie",
+        "session",
+        "salt",
+        "private",
+    }
+)
+_SENSITIVE_ENV_KEY_SUBSTRINGS: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "passphrase",
+    "passcode",
+    "secret",
+    "token",
+    "apikey",
+    "credential",
+    "passkey",
+    "dbpass",
+)
+_NON_SECRET_KEY_QUALIFIERS: frozenset[str] = frozenset(
+    {
+        "public",
+        "sort",
+        "cache",
+        "primary",
+        "foreign",
+        "partition",
+        "routing",
+        "i18n",
+        "translation",
+        "idempotency",
+    }
+)
+_SHORT_QUOTED_VALUE_RE = re.compile(r"""(?P<q>["'])(?P<val>[^"'\r\n]{1,3})(?P=q)""")
+_SENSITIVE_ASSIGN_RE = re.compile(
+    r"""(?P<prefix>(?P<q1>["']?)(?P<key>[A-Za-z_][A-Za-z0-9_.-]*)(?P=q1)\s*[:=]\s*(?P<q2>["']?))"""
+    r"""(?P<val>[^"' \t\r\n,;)\]}]+)""",
+)
+_ENV_NON_SECRET_LITERALS: frozenset[str] = frozenset(
+    {
+        "localhost",
+        "127.0.0.1",
+        "0.0.0.0",  # noqa: S104
+        "development",
+        "production",
+        "staging",
+        "disabled",
+        "enabled",
+        "postgresql",
+        "postgres",
+        "sqlite",
+        "mysql",
+        "redis",
+        "mongodb",
+        "warning",
+        "default",
+        "utf8mb4",
+        "application/json",
+        "example.com",
+        "example.invalid",
+    }
+)
 _SNAPSHOT_VERSION_HEADER = b"kerno-worktree-snapshot-v1\x00"
 _IGNORED_SNAPSHOT_VERSION_HEADER = b"kerno-ignored-snapshot-v1\x00"
 _READ_CHUNK_BYTES = 65_536
@@ -101,6 +204,191 @@ class WorktreeSnapshot(BaseModel):
     entry_count: int = Field(ge=0)
     total_bytes: int = Field(ge=0)
     ignored_entry_count: int = Field(ge=0)
+
+
+class WorktreeDiff(BaseModel):
+    """Read-only, bounded, redacted diff captured from a registered task worktree."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    task_id: str = Field(min_length=1)
+    branch: str = Field(min_length=1)
+    head_commit_sha: str = Field(min_length=1)
+    worktree_fingerprint: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+    ignored_policy: Literal["included"] = WORKTREE_IGNORED_POLICY
+    diff_text: str
+    diff_bytes: int = Field(ge=0)
+    truncated: bool = False
+    untracked_files: list[str] = Field(default_factory=list)
+    untracked_truncated: bool = False
+
+    def to_context(self) -> WorktreeDiffContext:
+        """Convert into plain validated data (no host paths) for Orchestrator."""
+        return WorktreeDiffContext(
+            branch=self.branch,
+            head_commit=self.head_commit_sha,
+            worktree_fingerprint=self.worktree_fingerprint,
+            worktree_ignored_policy=self.ignored_policy,
+            diff_text=self.diff_text,
+            truncated=self.truncated,
+            untracked_files=list(self.untracked_files),
+            untracked_truncated=self.untracked_truncated,
+        )
+
+
+class _EnvSecretRules(NamedTuple):
+    """Compiled redaction rules learned from tracked, untracked, and ignored ``.env`` files."""
+
+    literal_values: tuple[str, ...] = ()
+    boundary_values: tuple[str, ...] = ()
+    short_values: frozenset[str] = frozenset()
+    sensitive_keys: frozenset[str] = frozenset()
+
+
+_EMPTY_ENV_RULES = _EnvSecretRules()
+
+
+def _is_sensitive_env_key(key: str) -> bool:
+    """Return True if a ``.env`` key name indicates a secret/credential value."""
+    lower = key.strip().lower()
+    if not lower:
+        return False
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", lower) if tok]
+    if any(tok in _SENSITIVE_ENV_KEY_TOKENS for tok in tokens):
+        return True
+    if any(sub in lower for sub in _SENSITIVE_ENV_KEY_SUBSTRINGS):
+        return True
+    return tokens == ["key"] or (
+        bool(tokens)
+        and tokens[-1] == "key"
+        and not any(tok in _NON_SECRET_KEY_QUALIFIERS for tok in tokens[:-1])
+    )
+
+
+def _replace_boundary_value(text: str, value: str) -> str:
+    """Replace ``value`` with ``[REDACTED]`` on alphanumeric/underscore boundaries."""
+    left = r"(?<![A-Za-z0-9_])" if re.match(r"[A-Za-z0-9_]", value[0]) else ""
+    right = r"(?![A-Za-z0-9_])" if re.match(r"[A-Za-z0-9_]", value[-1]) else ""
+    pattern = re.compile(f"{left}{re.escape(value)}{right}")
+    return pattern.sub("[REDACTED]", text)
+
+
+def _redact_with_env_values(text: str, env_rules: _EnvSecretRules = _EMPTY_ENV_RULES) -> str:
+    """Redact values learned from ``.env`` / ``.env.*`` files, then pattern-redact."""
+    redacted = text
+    for secret in env_rules.literal_values:
+        if secret in redacted:
+            redacted = redacted.replace(secret, "[REDACTED]")
+    for secret in env_rules.boundary_values:
+        if secret in redacted:
+            redacted = _replace_boundary_value(redacted, secret)
+    if env_rules.short_values:
+        short_vals = env_rules.short_values
+        sens_keys = env_rules.sensitive_keys
+
+        def _replace_quoted(match: re.Match[str]) -> str:
+            val = match.group("val")
+            if val in short_vals:
+                q = match.group("q")
+                return f"{q}[REDACTED]{q}"
+            return match.group(0)
+
+        def _replace_assigned(match: re.Match[str]) -> str:
+            val = match.group("val")
+            if val not in short_vals:
+                return match.group(0)
+            key = match.group("key").lower()
+            if key in sens_keys or _is_sensitive_env_key(key):
+                return f"{match.group('prefix')}[REDACTED]"
+            return match.group(0)
+
+        redacted = _SHORT_QUOTED_VALUE_RE.sub(_replace_quoted, redacted)
+        redacted = _SENSITIVE_ASSIGN_RE.sub(_replace_assigned, redacted)
+    return redact_text(redacted)
+
+
+def _trim_utf8_redacted(
+    text: str,
+    max_bytes: int,
+    *,
+    env_secrets: _EnvSecretRules = _EMPTY_ENV_RULES,
+) -> tuple[str, bool]:
+    """Redact secrets before trimming cleanly on a UTF-8 code-point boundary."""
+    encoded = _redact_with_env_values(text, env_secrets).encode()
+    if len(encoded) <= max_bytes:
+        return encoded.decode("utf-8"), False
+    if max_bytes <= 0:
+        return "", True
+    return encoded[:max_bytes].decode("utf-8", errors="ignore"), True
+
+
+def _extract_env_secret_rules(
+    text: str,
+    *,
+    literal_values: set[str],
+    boundary_values: set[str],
+    short_values: set[str],
+    sensitive_keys: set[str],
+) -> None:
+    """Populate secret redaction buckets from ``.env`` / ``.env.*`` file content."""
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        candidate_line = stripped
+        if candidate_line.lower().startswith("export "):
+            after_export = candidate_line[7:].lstrip()
+            if "=" in after_export:
+                candidate_line = after_export
+        key_name = ""
+        is_sensitive_key = False
+        candidates: list[str] = []
+        if "=" in candidate_line:
+            raw_key, rhs = candidate_line.split("=", 1)
+            key_name = raw_key.strip()
+            is_sensitive_key = _is_sensitive_env_key(key_name)
+            rhs = rhs.strip()
+            if len(rhs) >= 2 and rhs[0] == rhs[-1] and rhs[0] in {'"', "'"}:
+                inner = rhs[1:-1]
+                candidates.append(inner)
+                if rhs[0] == '"':
+                    candidates.append(inner.replace('\\"', '"').replace("\\\\", "\\"))
+            else:
+                candidates.append(rhs)
+                if " #" in rhs or "\t#" in rhs:
+                    stripped_rhs = re.split(r"\s+#", rhs, maxsplit=1)[0].rstrip()
+                    candidates.append(stripped_rhs)
+                    if (
+                        len(stripped_rhs) >= 2
+                        and stripped_rhs[0] == stripped_rhs[-1]
+                        and stripped_rhs[0] in {'"', "'"}
+                    ):
+                        inner = stripped_rhs[1:-1]
+                        candidates.append(inner)
+                        if stripped_rhs[0] == '"':
+                            candidates.append(inner.replace('\\"', '"').replace("\\\\", "\\"))
+        else:
+            candidates.append(stripped)
+        for raw_val in candidates:
+            val = raw_val.strip()
+            if not val or val == "[REDACTED]":
+                continue
+            if is_sensitive_key:
+                sensitive_keys.add(key_name.lower())
+                if len(val) >= _MIN_ENV_SECRET_LEN:
+                    literal_values.add(val)
+                elif len(val) >= _MIN_SENSITIVE_BOUNDARY_LEN:
+                    boundary_values.add(val)
+                else:
+                    short_values.add(val)
+            else:
+                if (
+                    len(val) < _MIN_ENV_SECRET_LEN
+                    or val.isdigit()
+                    or val.lower() in _ENV_NON_SECRET_LITERALS
+                ):
+                    continue
+                literal_values.add(val)
 
 
 def _hash_snapshot_field(hasher: hashlib._Hash, tag: bytes, data: bytes) -> None:
@@ -343,6 +631,18 @@ def validate_task_id(task_id: str) -> str:
 def _is_forbidden_component(name: str) -> bool:
     lower = name.lower()
     return lower in {".git", ".env"} or lower.startswith(".env.")
+
+
+def _is_env_relpath(rel_posix: str) -> bool:
+    """Return True if any path segment is ``.env`` or ``.env.*`` (case-insensitive)."""
+    parts = rel_posix.replace("\\", "/").split("/")
+    return any(part.lower() == ".env" or part.lower().startswith(".env.") for part in parts)
+
+
+def _is_sensitive_or_unsafe_relpath(rel_posix: str) -> bool:
+    """Return True if a Git-relative path contains empty, dot, or forbidden segments."""
+    parts = rel_posix.replace("\\", "/").split("/")
+    return any(part in {"", ".", ".."} or _is_forbidden_component(part) for part in parts)
 
 
 def _assert_no_symlink_components(base: Path, target: Path) -> None:
@@ -1746,4 +2046,628 @@ class GitWorktreeManager:
                 "(ignored files preserved; main untouched)."
             ),
             details=None,
+        )
+
+    def _read_regular_utf8_file(
+        self,
+        path: Path,
+        *,
+        max_redact_bytes: int = MAX_UNTRACKED_REDACT_READ_BYTES,
+    ) -> tuple[str | None, str | None]:
+        """Read a regular non-symlink non-binary UTF-8 file whole up to ``max_redact_bytes``."""
+        try:
+            lstat_info = os.lstat(path)
+        except FileNotFoundError:
+            return None, "missing"
+        except OSError:
+            return None, "unreadable"
+        if not stat.S_ISREG(lstat_info.st_mode):
+            return None, "non_regular"
+        if lstat_info.st_size > max_redact_bytes:
+            return None, "too_large_to_redact"
+        flags = os.O_RDONLY
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            return None, "missing"
+        except OSError:
+            return None, "unreadable"
+        try:
+            fstat_info = os.fstat(fd)
+            if not stat.S_ISREG(fstat_info.st_mode) or not os.path.samestat(lstat_info, fstat_info):
+                return None, "non_regular"
+            if fstat_info.st_size > max_redact_bytes:
+                return None, "too_large_to_redact"
+            chunks: list[bytes] = []
+            total = 0
+            limit = max_redact_bytes + 1
+            while total < limit:
+                chunk = os.read(fd, min(_READ_CHUNK_BYTES, limit - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+                if total > max_redact_bytes:
+                    return None, "too_large_to_redact"
+            raw = b"".join(chunks)
+        finally:
+            os.close(fd)
+        if b"\x00" in raw:
+            return None, "binary"
+        return raw.decode("utf-8", errors="replace"), None
+
+    def _read_untracked_text_snippet(
+        self,
+        path: Path,
+        *,
+        max_redact_bytes: int = MAX_UNTRACKED_REDACT_READ_BYTES,
+        env_secrets: _EnvSecretRules = _EMPTY_ENV_RULES,
+    ) -> tuple[str | None, str | None]:
+        """Read and fully redact a regular non-symlink non-binary UTF-8 untracked file.
+
+        Returns ``(redacted_text, skip_reason)``. Files exceeding ``max_redact_bytes``
+        are omitted rather than sliced before redaction so credentials split at a
+        truncation boundary cannot evade ``redact_text()``.
+        """
+        raw_text, skip_reason = self._read_regular_utf8_file(
+            path,
+            max_redact_bytes=max_redact_bytes,
+        )
+        if raw_text is None:
+            return None, skip_reason
+        return _redact_with_env_values(raw_text, env_secrets), None
+
+    def _collect_env_secrets(
+        self,
+        resolved_wt: Path,
+    ) -> tuple[_EnvSecretRules, str | None]:
+        """Collect redaction rules from tracked, untracked, and ignored ``.env`` files.
+
+        Reads regular blobs from ``HEAD``, the Git index, and the live worktree (for paths
+        tracked in the index, untracked ``.env`` / ``.env.*`` paths via
+        ``git ls-files --others --exclude-standard -z``, and ignored ``.env`` / ``.env.*`` paths
+        via ``git ls-files --others --ignored --exclude-standard -z`` scoped by pathspecs)
+        strictly in memory — contents are never sent to the model. Fails closed by returning an
+        omission reason if any ``.env`` source exceeds scan caps, is binary, is a
+        symlink/non-regular file, or cannot be safely read.
+        """
+        blob_entries: dict[str, str] = {}
+        index_env_paths: set[str] = set()
+        others_env_paths: set[str] = set()
+        env_paths_seen: set[str] = set()
+
+        ls_tree_proc = self._run_git_bytes(
+            ["--no-optional-locks", "ls-tree", "-r", "-z", "HEAD"],
+            cwd=resolved_wt,
+            input_bytes=b"",
+        )
+        if ls_tree_proc.returncode != 0:
+            detail = redact_text(
+                (ls_tree_proc.stderr or ls_tree_proc.stdout)
+                .decode("utf-8", errors="replace")
+                .strip()
+            )
+            raise WorkspaceError(
+                f"Git ls-tree failed (exit {ls_tree_proc.returncode}): {detail or 'unknown error'}"
+            )
+        for rec in ls_tree_proc.stdout.split(b"\x00"):
+            if not rec or b"\t" not in rec:
+                continue
+            meta_bytes, path_bytes = rec.split(b"\t", 1)
+            meta_parts = meta_bytes.decode("ascii", errors="replace").split()
+            if len(meta_parts) != 3:
+                continue
+            mode, obj_type, oid = meta_parts
+            rel_posix = path_bytes.decode("utf-8", errors="replace")
+            if _is_env_relpath(rel_posix):
+                if mode not in {"100644", "100755"} or obj_type != "blob":
+                    safe_rel, _ = _trim_utf8_redacted(rel_posix, MAX_REVIEW_DIFF_FILE_PATH_BYTES)
+                    return (
+                        _EMPTY_ENV_RULES,
+                        f"sensitive .env file is non-regular or symlink: {safe_rel}",
+                    )
+                env_paths_seen.add(rel_posix)
+                blob_entries.setdefault(oid, rel_posix)
+
+        ls_index_proc = self._run_git_bytes(
+            ["--no-optional-locks", "ls-files", "-s", "-z"],
+            cwd=resolved_wt,
+            input_bytes=b"",
+        )
+        if ls_index_proc.returncode != 0:
+            detail = redact_text(
+                (ls_index_proc.stderr or ls_index_proc.stdout)
+                .decode("utf-8", errors="replace")
+                .strip()
+            )
+            raise WorkspaceError(
+                f"Git ls-files -s failed (exit {ls_index_proc.returncode}): "
+                f"{detail or 'unknown error'}"
+            )
+        for rec in ls_index_proc.stdout.split(b"\x00"):
+            if not rec or b"\t" not in rec:
+                continue
+            meta_bytes, path_bytes = rec.split(b"\t", 1)
+            meta_parts = meta_bytes.decode("ascii", errors="replace").split()
+            if len(meta_parts) != 3:
+                continue
+            mode, oid, _stage = meta_parts
+            rel_posix = path_bytes.decode("utf-8", errors="replace")
+            if _is_env_relpath(rel_posix):
+                if mode not in {"100644", "100755"}:
+                    safe_rel, _ = _trim_utf8_redacted(rel_posix, MAX_REVIEW_DIFF_FILE_PATH_BYTES)
+                    return (
+                        _EMPTY_ENV_RULES,
+                        f"sensitive .env file is non-regular or symlink: {safe_rel}",
+                    )
+                env_paths_seen.add(rel_posix)
+                index_env_paths.add(rel_posix)
+                blob_entries.setdefault(oid, rel_posix)
+
+        for ls_label, ls_args in (
+            (
+                "ls-files --others --exclude-standard",
+                ["--no-optional-locks", "ls-files", "--others", "--exclude-standard", "-z"],
+            ),
+            (
+                "ls-files --others --ignored --exclude-standard",
+                [
+                    "--no-optional-locks",
+                    "ls-files",
+                    "--others",
+                    "--ignored",
+                    "--exclude-standard",
+                    "-z",
+                    "--",
+                    *_ENV_IGNORED_PATHSPECS,
+                ],
+            ),
+        ):
+            ls_proc = self._run_git_bytes(
+                ls_args,
+                cwd=resolved_wt,
+                input_bytes=b"",
+            )
+            if ls_proc.returncode != 0:
+                detail = redact_text(
+                    (ls_proc.stderr or ls_proc.stdout).decode("utf-8", errors="replace").strip()
+                )
+                raise WorkspaceError(
+                    f"Git {ls_label} failed (exit {ls_proc.returncode}): "
+                    f"{detail or 'unknown error'}"
+                )
+            for rec in ls_proc.stdout.split(b"\x00"):
+                if not rec:
+                    continue
+                rel_posix = rec.decode("utf-8", errors="replace")
+                if _is_env_relpath(rel_posix):
+                    env_paths_seen.add(rel_posix)
+                    others_env_paths.add(rel_posix)
+
+        if not env_paths_seen:
+            return _EMPTY_ENV_RULES, None
+        if len(env_paths_seen) > _MAX_ENV_SCAN_FILES:
+            return _EMPTY_ENV_RULES, (
+                f"sensitive .env file count exceeds safe redaction cap ({_MAX_ENV_SCAN_FILES})"
+            )
+
+        literal_values: set[str] = set()
+        boundary_values: set[str] = set()
+        short_values: set[str] = set()
+        sensitive_keys: set[str] = set()
+        total_bytes = 0
+
+        for oid in sorted(blob_entries):
+            rel_posix = blob_entries[oid]
+            safe_rel, _ = _trim_utf8_redacted(rel_posix, MAX_REVIEW_DIFF_FILE_PATH_BYTES)
+            size_proc = self._run_git_bytes(
+                ["--no-optional-locks", "cat-file", "-s", oid],
+                cwd=resolved_wt,
+                input_bytes=b"",
+            )
+            if size_proc.returncode != 0:
+                return _EMPTY_ENV_RULES, f"unable to inspect sensitive .env file size: {safe_rel}"
+            try:
+                blob_size = int(size_proc.stdout.decode("ascii", errors="strict").strip())
+            except (UnicodeDecodeError, ValueError):
+                return _EMPTY_ENV_RULES, f"invalid sensitive .env file size: {safe_rel}"
+            if (
+                blob_size > MAX_UNTRACKED_REDACT_READ_BYTES
+                or total_bytes + blob_size > _MAX_ENV_TOTAL_BYTES
+            ):
+                return (
+                    _EMPTY_ENV_RULES,
+                    f"sensitive .env file exceeds safe redaction size cap: {safe_rel}",
+                )
+
+            blob_proc = self._run_git_bytes(
+                ["--no-optional-locks", "cat-file", "blob", oid],
+                cwd=resolved_wt,
+                input_bytes=b"",
+            )
+            if blob_proc.returncode != 0:
+                return _EMPTY_ENV_RULES, f"unable to read sensitive .env file: {safe_rel}"
+            raw_blob = blob_proc.stdout
+            if (
+                len(raw_blob) > MAX_UNTRACKED_REDACT_READ_BYTES
+                or total_bytes + len(raw_blob) > _MAX_ENV_TOTAL_BYTES
+            ):
+                return (
+                    _EMPTY_ENV_RULES,
+                    f"sensitive .env file exceeds safe redaction size cap: {safe_rel}",
+                )
+            total_bytes += len(raw_blob)
+            if b"\x00" in raw_blob:
+                return (
+                    _EMPTY_ENV_RULES,
+                    f"sensitive .env file is binary and cannot be safely scanned: {safe_rel}",
+                )
+            _extract_env_secret_rules(
+                raw_blob.decode("utf-8", errors="replace"),
+                literal_values=literal_values,
+                boundary_values=boundary_values,
+                short_values=short_values,
+                sensitive_keys=sensitive_keys,
+            )
+
+        for rel_posix in sorted(index_env_paths | others_env_paths):
+            safe_rel, _ = _trim_utf8_redacted(rel_posix, MAX_REVIEW_DIFF_FILE_PATH_BYTES)
+            rel_parts = rel_posix.replace("\\", "/").split("/")
+            if any(part in {"", ".", ".."} for part in rel_parts):
+                return _EMPTY_ENV_RULES, f"sensitive .env file has unsafe path: {safe_rel}"
+            remaining = _MAX_ENV_TOTAL_BYTES - total_bytes
+            if remaining < 0:
+                return (
+                    _EMPTY_ENV_RULES,
+                    f"sensitive .env file exceeds safe redaction size cap: {safe_rel}",
+                )
+            wt_cap = min(MAX_UNTRACKED_REDACT_READ_BYTES, remaining)
+            raw_text, skip_reason = self._read_regular_utf8_file(
+                resolved_wt.joinpath(*rel_parts),
+                max_redact_bytes=wt_cap,
+            )
+            if raw_text is None:
+                if skip_reason == "missing" and rel_posix in index_env_paths:
+                    continue
+                if skip_reason == "too_large_to_redact":
+                    return (
+                        _EMPTY_ENV_RULES,
+                        f"sensitive .env file exceeds safe redaction size cap: {safe_rel}",
+                    )
+                if skip_reason == "binary":
+                    return (
+                        _EMPTY_ENV_RULES,
+                        f"sensitive .env file is binary and cannot be safely scanned: {safe_rel}",
+                    )
+                if skip_reason == "non_regular":
+                    return (
+                        _EMPTY_ENV_RULES,
+                        f"sensitive .env file is non-regular or symlink: {safe_rel}",
+                    )
+                return _EMPTY_ENV_RULES, f"unable to read sensitive .env file: {safe_rel}"
+            total_bytes += len(raw_text.encode())
+            _extract_env_secret_rules(
+                raw_text,
+                literal_values=literal_values,
+                boundary_values=boundary_values,
+                short_values=short_values,
+                sensitive_keys=sensitive_keys,
+            )
+
+        return (
+            _EnvSecretRules(
+                literal_values=tuple(sorted(literal_values, key=lambda item: (-len(item), item))),
+                boundary_values=tuple(sorted(boundary_values, key=lambda item: (-len(item), item))),
+                short_values=frozenset(short_values),
+                sensitive_keys=frozenset(sensitive_keys),
+            ),
+            None,
+        )
+
+    def diff(
+        self,
+        task_id: str,
+        *,
+        max_bytes: int = MAX_REVIEW_DIFF_BYTES,
+    ) -> WorktreeDiff:
+        """Capture a read-only, bounded, redacted diff against ``HEAD`` for Reviewer context.
+
+        Disables external diff helpers and textconv filters (``--no-ext-diff --no-textconv``),
+        excludes sensitive or unsafe tracked and untracked paths (``.git``, ``.env``, ``.env.*``
+        case-insensitively at any depth, including renames/copies involving them), redacts values
+        learned in memory from tracked, untracked, and ignored ``.env`` / ``.env.*`` files
+        (including short and numeric values for sensitive key names) to catch copied secrets and
+        low-similarity renames, reads untracked regular UTF-8 files whole (up to
+        ``MAX_UNTRACKED_REDACT_READ_BYTES``) and runs redaction before any truncation (omitting
+        files that exceed the safe redaction cap, binary files, and symlinks), and re-verifies
+        the worktree fingerprint after collection so stale diffs fail closed.
+        """
+        if max_bytes <= 0 or max_bytes > MAX_REVIEW_DIFF_BYTES:
+            raise WorkspaceError(
+                f"max_bytes must be between 1 and {MAX_REVIEW_DIFF_BYTES} (got {max_bytes})."
+            )
+        snap = self.snapshot(task_id)
+        resolved_wt = Path(snap.worktree_path)
+
+        env_secrets, env_omission = self._collect_env_secrets(resolved_wt)
+        if env_omission is not None:
+            snap_after = self.snapshot(task_id)
+            if (
+                snap_after.branch != snap.branch
+                or snap_after.head_commit_sha != snap.head_commit_sha
+                or snap_after.fingerprint != snap.fingerprint
+                or snap_after.ignored_policy != snap.ignored_policy
+            ):
+                raise WorkspaceError(
+                    f"Task worktree for '{snap.task_id}' changed while collecting diff; "
+                    "refusing to return stale diff."
+                )
+            omitted_text, _ = _trim_utf8_redacted(
+                f"# Worktree diff omitted ({env_omission}).\n",
+                max_bytes,
+            )
+            return WorktreeDiff(
+                task_id=snap.task_id,
+                branch=snap.branch,
+                head_commit_sha=snap.head_commit_sha,
+                worktree_fingerprint=snap.fingerprint,
+                ignored_policy=snap.ignored_policy,
+                diff_text=omitted_text,
+                diff_bytes=len(omitted_text.encode()),
+                truncated=True,
+                untracked_files=[],
+                untracked_truncated=False,
+            )
+
+        name_status_proc = self._run_git_bytes(
+            [
+                "--no-optional-locks",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--find-renames",
+                "--name-status",
+                "-z",
+                "HEAD",
+            ],
+            cwd=resolved_wt,
+            input_bytes=b"",
+        )
+        if name_status_proc.returncode != 0:
+            detail = redact_text(
+                (name_status_proc.stderr or name_status_proc.stdout)
+                .decode("utf-8", errors="replace")
+                .strip()
+            )
+            raise WorkspaceError(
+                f"Git diff --name-status failed (exit {name_status_proc.returncode}): "
+                f"{detail or 'unknown error'}"
+            )
+
+        sections: list[str] = []
+        safe_tracked_paths: set[str] = set()
+        ns_tokens = name_status_proc.stdout.split(b"\x00")
+        if ns_tokens and ns_tokens[-1] == b"":
+            ns_tokens.pop()
+        idx = 0
+        while idx < len(ns_tokens):
+            status = ns_tokens[idx].decode("utf-8", errors="replace")
+            idx += 1
+            if not status:
+                raise WorkspaceError("Malformed git diff --name-status output: empty status.")
+            if status[0] in {"R", "C"}:
+                if idx + 1 >= len(ns_tokens):
+                    raise WorkspaceError(
+                        "Malformed git diff --name-status output: truncated rename/copy entry."
+                    )
+                old_rel = ns_tokens[idx].decode("utf-8", errors="replace")
+                new_rel = ns_tokens[idx + 1].decode("utf-8", errors="replace")
+                idx += 2
+                if _is_sensitive_or_unsafe_relpath(old_rel) or _is_sensitive_or_unsafe_relpath(
+                    new_rel
+                ):
+                    safe_old, _ = _trim_utf8_redacted(
+                        old_rel,
+                        MAX_REVIEW_DIFF_FILE_PATH_BYTES,
+                        env_secrets=env_secrets,
+                    )
+                    safe_new, _ = _trim_utf8_redacted(
+                        new_rel,
+                        MAX_REVIEW_DIFF_FILE_PATH_BYTES,
+                        env_secrets=env_secrets,
+                    )
+                    prefix = "\n" if sections else ""
+                    sections.append(
+                        f"{prefix}# Tracked file skipped (sensitive or unsafe path): "
+                        f"{safe_old} -> {safe_new}\n"
+                    )
+                else:
+                    safe_tracked_paths.add(old_rel)
+                    safe_tracked_paths.add(new_rel)
+            else:
+                if idx >= len(ns_tokens):
+                    raise WorkspaceError(
+                        "Malformed git diff --name-status output: truncated path entry."
+                    )
+                rel_posix = ns_tokens[idx].decode("utf-8", errors="replace")
+                idx += 1
+                if _is_sensitive_or_unsafe_relpath(rel_posix):
+                    safe_rel, _ = _trim_utf8_redacted(
+                        rel_posix,
+                        MAX_REVIEW_DIFF_FILE_PATH_BYTES,
+                        env_secrets=env_secrets,
+                    )
+                    prefix = "\n" if sections else ""
+                    sections.append(
+                        f"{prefix}# Tracked file skipped (sensitive or unsafe path): {safe_rel}\n"
+                    )
+                else:
+                    safe_tracked_paths.add(rel_posix)
+
+        tracked_batches: list[list[str]] = []
+        current_batch: list[str] = []
+        current_batch_bytes = 0
+        max_pathspec_batch_bytes = 8_000
+        for rel_posix in sorted(safe_tracked_paths):
+            spec_bytes = len(f":(literal){rel_posix}".encode()) + 1
+            if current_batch and current_batch_bytes + spec_bytes > max_pathspec_batch_bytes:
+                tracked_batches.append(current_batch)
+                current_batch = []
+                current_batch_bytes = 0
+            current_batch.append(rel_posix)
+            current_batch_bytes += spec_bytes
+        if current_batch:
+            tracked_batches.append(current_batch)
+
+        for batch in tracked_batches:
+            diff_proc = self._run_git_bytes(
+                [
+                    "--no-optional-locks",
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--find-renames",
+                    "HEAD",
+                    "--",
+                    *(f":(literal){rel}" for rel in batch),
+                ],
+                cwd=resolved_wt,
+                input_bytes=b"",
+            )
+            if diff_proc.returncode != 0:
+                detail = redact_text(
+                    (diff_proc.stderr or diff_proc.stdout).decode("utf-8", errors="replace").strip()
+                )
+                raise WorkspaceError(
+                    f"Git diff failed (exit {diff_proc.returncode}): {detail or 'unknown error'}"
+                )
+            raw_tracked_diff = diff_proc.stdout.decode("utf-8", errors="replace")
+            if raw_tracked_diff:
+                sections.append(_redact_with_env_values(raw_tracked_diff, env_secrets))
+
+        untracked_proc = self._run_git_bytes(
+            [
+                "--no-optional-locks",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ],
+            cwd=resolved_wt,
+            input_bytes=b"",
+        )
+        if untracked_proc.returncode != 0:
+            detail = redact_text(
+                (untracked_proc.stderr or untracked_proc.stdout)
+                .decode("utf-8", errors="replace")
+                .strip()
+            )
+            raise WorkspaceError(
+                f"Git ls-files failed (exit {untracked_proc.returncode}): "
+                f"{detail or 'unknown error'}"
+            )
+
+        untracked_raw = [
+            rec.decode("utf-8", errors="replace")
+            for rec in untracked_proc.stdout.split(b"\x00")
+            if rec
+        ]
+        untracked_raw.sort()
+        untracked_files: list[str] = []
+        untracked_truncated = False
+        untracked_bytes_used = 0
+        current_bytes = sum(len(s.encode("utf-8")) for s in sections)
+        any_truncated = current_bytes > max_bytes
+
+        for rel_posix in untracked_raw:
+            safe_rel, _ = _trim_utf8_redacted(
+                rel_posix,
+                MAX_REVIEW_DIFF_FILE_PATH_BYTES,
+                env_secrets=env_secrets,
+            )
+            rel_bytes = len(safe_rel.encode("utf-8"))
+            if (
+                len(untracked_files) >= MAX_REVIEW_DIFF_FILES_COUNT
+                or untracked_bytes_used + rel_bytes > MAX_REVIEW_DIFF_FILES_TOTAL_BYTES
+            ):
+                untracked_truncated = True
+            else:
+                untracked_files.append(safe_rel)
+                untracked_bytes_used += rel_bytes
+
+            if _is_sensitive_or_unsafe_relpath(rel_posix):
+                header = f"\n# Untracked file skipped (sensitive or unsafe path): {safe_rel}\n"
+                sections.append(header)
+                continue
+
+            if current_bytes >= max_bytes:
+                any_truncated = True
+                continue
+
+            redacted_snippet, skip_reason = self._read_untracked_text_snippet(
+                resolved_wt.joinpath(*rel_posix.split("/")),
+                env_secrets=env_secrets,
+            )
+            if redacted_snippet is None:
+                if skip_reason == "too_large_to_redact":
+                    any_truncated = True
+                    sections.append(
+                        "\n# Untracked file omitted (exceeds safe redaction size cap): "
+                        f"{safe_rel}\n"
+                    )
+                else:
+                    sections.append(
+                        f"\n# Untracked file skipped (binary or non-regular): {safe_rel}\n"
+                    )
+                continue
+
+            body_lines = redacted_snippet.splitlines()
+            if redacted_snippet.endswith("\n") and not body_lines:
+                body_lines = [""]
+            added_lines = "\n".join(f"+{line}" for line in body_lines)
+            block = (
+                f"diff --git a/{safe_rel} b/{safe_rel}\n"
+                f"new file mode 100644\n"
+                f"--- /dev/null\n"
+                f"+++ b/{safe_rel}\n"
+                f"{added_lines}\n"
+            )
+            sections.append(block)
+            current_bytes += len(block.encode("utf-8"))
+
+        snap_after = self.snapshot(task_id)
+        if (
+            snap_after.branch != snap.branch
+            or snap_after.head_commit_sha != snap.head_commit_sha
+            or snap_after.fingerprint != snap.fingerprint
+            or snap_after.ignored_policy != snap.ignored_policy
+        ):
+            raise WorkspaceError(
+                f"Task worktree for '{snap.task_id}' changed while collecting diff; "
+                "refusing to return stale diff."
+            )
+
+        combined = "".join(sections)
+        trimmed_text, text_truncated = _trim_utf8_redacted(
+            combined,
+            max_bytes,
+            env_secrets=env_secrets,
+        )
+        final_bytes = len(trimmed_text.encode("utf-8"))
+        return WorktreeDiff(
+            task_id=snap.task_id,
+            branch=snap.branch,
+            head_commit_sha=snap.head_commit_sha,
+            worktree_fingerprint=snap.fingerprint,
+            ignored_policy=snap.ignored_policy,
+            diff_text=trimmed_text,
+            diff_bytes=final_bytes,
+            truncated=any_truncated or text_truncated,
+            untracked_files=untracked_files,
+            untracked_truncated=untracked_truncated,
         )

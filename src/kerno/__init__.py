@@ -23,6 +23,7 @@ from kerno.errors import (
 )
 from kerno.models import (
     MAX_RESULT_PATCH_BYTES,
+    MAX_REVIEW_DIFF_BYTES,
     AgentResult,
     AgentRole,
     EventType,
@@ -46,6 +47,7 @@ from kerno.models import (
     VerificationCheckEvidence,
     VerificationResultPayload,
     WorkflowState,
+    WorktreeDiffContext,
     extract_unified_diff_paths,
 )
 from kerno.orchestrator import Orchestrator
@@ -82,6 +84,7 @@ from kerno.workspace import (
     PatchRevertCheckResult,
     PatchRevertResult,
     WorkspaceInfo,
+    WorktreeDiff,
     WorktreeSnapshot,
     validate_task_id,
 )
@@ -93,6 +96,7 @@ __all__ = [
     "DEFAULT_VERIFY_CHECKS",
     "MAX_PATCH_BYTES",
     "MAX_RESULT_PATCH_BYTES",
+    "MAX_REVIEW_DIFF_BYTES",
     "MAX_VERIFY_OUTPUT_BYTES",
     "TERMINAL_STATES",
     "WORKTREE_IGNORED_POLICY",
@@ -166,6 +170,8 @@ __all__ = [
     "WorkspaceInfo",
     "WorkspaceVerifyConfig",
     "WorkspaceVerifyResult",
+    "WorktreeDiff",
+    "WorktreeDiffContext",
     "WorktreeSnapshot",
     "__version__",
     "configure_logging",

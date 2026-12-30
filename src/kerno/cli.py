@@ -420,6 +420,15 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional additional focus for this single proposal-only REVIEWER request.",
     )
+    rev_p.add_argument(
+        "--repo",
+        type=Path,
+        default=None,
+        help=(
+            "Optional repository root to capture a read-only, bounded, redacted worktree diff "
+            "for the Reviewer (wrapped as untrusted input)."
+        ),
+    )
 
     mock_p = task_sub.add_parser(
         "run-mock",
@@ -726,6 +735,7 @@ def _handle_task_command(
         return payload
 
     if cmd == "develop":
+        retry_review_ev, retry_ver_ev = orchestrator.get_current_retry_feedback(args.task_id)
         task, response, approved_plan = orchestrator.develop_task(
             args.task_id,
             provider_name=args.provider,
@@ -768,14 +778,20 @@ def _handle_task_command(
             "auto_transition_applied": False,
             "held_recommended_next_state": rec.value if rec is not None else None,
             "proposal": proposal_dump,
+            "retry_reviewer_event_id": retry_review_ev.event_id if retry_review_ev else None,
+            "retry_verification_event_id": retry_ver_ev.event_id if retry_ver_ev else None,
             "next_actions": next_actions,
         }
 
     if cmd == "review":
+        worktree_diff_ctx = None
+        if args.repo is not None:
+            worktree_diff_ctx = GitWorktreeManager(args.repo).diff(args.task_id).to_context()
         task, response, approved_plan, dev_proposal = orchestrator.review_task(
             args.task_id,
             provider_name=args.provider,
             prompt=args.prompt,
+            worktree_diff=worktree_diff_ctx,
         )
         rec = response.agent_result.recommended_next_state
         status = response.agent_result.status
@@ -790,7 +806,7 @@ def _handle_task_command(
                 next_actions["revise"] = f"kerno task transition {task.task_id} --to IMPLEMENTING"
             else:
                 next_actions["fail"] = f"kerno task transition {task.task_id} --to FAILED"
-        return {
+        review_payload: dict[str, Any] = {
             "task_id": task.task_id,
             "state": task.state.value,
             "provider": response.provider_name,
@@ -804,12 +820,24 @@ def _handle_task_command(
             "approved_plan_request_id": approved_plan.payload.get("request_id"),
             "developer_proposal_event_id": dev_proposal.event_id,
             "developer_proposal_request_id": dev_proposal.payload.get("request_id"),
-            "proposal_only": True,
+            "proposal_only": worktree_diff_ctx is None,
+            "worktree_diff_included": worktree_diff_ctx is not None,
             "auto_transition_applied": False,
             "held_recommended_next_state": rec.value if rec is not None else None,
-            "review": response.agent_result.model_dump(mode="json"),
+            "review": redact_value(response.agent_result.model_dump(mode="json")),
             "next_actions": next_actions,
         }
+        if worktree_diff_ctx is not None:
+            review_payload["worktree_diff"] = {
+                "branch": worktree_diff_ctx.branch,
+                "head_commit": worktree_diff_ctx.head_commit,
+                "worktree_fingerprint": worktree_diff_ctx.worktree_fingerprint,
+                "worktree_ignored_policy": worktree_diff_ctx.worktree_ignored_policy,
+                "truncated": worktree_diff_ctx.truncated,
+                "untracked_files": worktree_diff_ctx.untracked_files,
+                "untracked_truncated": worktree_diff_ctx.untracked_truncated,
+            }
+        return review_payload
 
     if cmd == "run-mock":
         return orchestrator.run_mock_lifecycle(args.task_id).model_dump(mode="json")
