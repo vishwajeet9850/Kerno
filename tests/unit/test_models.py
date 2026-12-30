@@ -13,6 +13,8 @@ from kerno.models import (
     MAX_PATCH_REVERT_PAYLOAD_BYTES,
     MAX_PATCH_STATUS_LINES_COUNT,
     MAX_RESULT_PATCH_BYTES,
+    MAX_REVIEW_DIFF_BYTES,
+    MAX_REVIEW_DIFF_FILES_COUNT,
     MAX_VERIFICATION_CHECKS_COUNT,
     MAX_VERIFICATION_MESSAGE_BYTES,
     MAX_VERIFICATION_OUTPUT_EXCERPT_BYTES,
@@ -33,12 +35,14 @@ from kerno.models import (
     VerificationCheckEvidence,
     VerificationResultPayload,
     WorkflowState,
+    WorktreeDiffContext,
     extract_unified_diff_paths,
     validate_agent_result_limits,
     validate_patch_applied_payload_limits,
     validate_patch_revert_requested_payload_limits,
     validate_patch_reverted_payload_limits,
     validate_verification_payload_limits,
+    validate_worktree_diff_context_limits,
 )
 
 pytestmark = pytest.mark.unit
@@ -549,3 +553,61 @@ def test_patch_revert_models_and_extract_paths() -> None:
     with pytest.raises(ValidationError):
         PatchRevertRequestedPayload.model_validate({**req.model_dump(), "worktree_path": "/abs"})
     assert MAX_PATCH_REVERT_PAYLOAD_BYTES > 0
+
+
+def test_worktree_diff_context_validation_and_limits() -> None:
+    ctx = WorktreeDiffContext(
+        branch="kerno/t-1",
+        head_commit="a" * 40,
+        worktree_fingerprint="b" * 64,
+        diff_text="diff --git a/a.py b/a.py\n-1\n+2\n",
+        truncated=False,
+        untracked_files=["new.py"],
+    )
+    validate_worktree_diff_context_limits(ctx)
+
+    # Exact UTF-8 byte boundary enforced on diff_text.
+    n_emoji, rem = divmod(MAX_REVIEW_DIFF_BYTES, 4)
+    exact_text = ("🚀" * n_emoji) + ("a" * rem)
+    assert len(exact_text.encode("utf-8")) == MAX_REVIEW_DIFF_BYTES
+    WorktreeDiffContext(
+        branch="kerno/t-1",
+        head_commit="a" * 40,
+        worktree_fingerprint="b" * 64,
+        diff_text=exact_text,
+    )
+    with pytest.raises(ValidationError):
+        WorktreeDiffContext(
+            branch="kerno/t-1",
+            head_commit="a" * 40,
+            worktree_fingerprint="b" * 64,
+            diff_text=exact_text + "x",
+        )
+    with pytest.raises(ValidationError):
+        WorktreeDiffContext(
+            branch="kerno/t-1",
+            head_commit="a" * 40,
+            worktree_fingerprint="BAD",
+        )
+    with pytest.raises(ValidationError):
+        WorktreeDiffContext(
+            branch="kerno/t-1",
+            head_commit="a" * 40,
+            worktree_fingerprint="b" * 64,
+            untracked_files=["f"] * (MAX_REVIEW_DIFF_FILES_COUNT + 1),
+        )
+    with pytest.raises(ValidationError):
+        WorktreeDiffContext.model_validate({**ctx.model_dump(), "worktree_path": "/abs/path"})
+
+    bypassed = WorktreeDiffContext.model_construct(
+        branch="kerno/t-1",
+        head_commit="a" * 40,
+        worktree_fingerprint="b" * 64,
+        worktree_ignored_policy="included",
+        diff_text=exact_text + "x",
+        truncated=False,
+        untracked_files=[],
+        untracked_truncated=False,
+    )
+    with pytest.raises(ValueError, match="diff_text"):
+        validate_worktree_diff_context_limits(bypassed)
