@@ -25,6 +25,7 @@ from kerno import (
     Orchestrator,
     PatchAppliedPayload,
     ProposedPatch,
+    ProviderResponseError,
     ResultStatus,
     SQLiteTaskEventStore,
     TaskEvent,
@@ -33,6 +34,7 @@ from kerno import (
 from kerno.cli import main as cli_main
 from kerno.orchestrator import PATCH_APPLIED_ACTOR
 from kerno.providers.gemini import GeminiHttpRequest, GeminiHttpResponse
+from kerno.security import redact_text
 
 pytestmark = pytest.mark.integration
 
@@ -149,7 +151,7 @@ def _record_dev_patch(
         )
         orch = Orchestrator(store, providers={"mock": mock})
         _advance_to_implementing_with_plan(orch, task_id)
-        orch.develop_task(task_id, provider_name="mock")
+        orch.develop_task(task_id, provider_name="mock", secret_redactor=redact_text)
         events = orch.get_history(task_id)
         dev_ev = events[-1]
         assert dev_ev.event_type == EventType.AGENT_RESULT_RECORDED
@@ -329,7 +331,14 @@ def test_apply_patch_exact_utf8_new_file_and_gemini_schema_support(
         gemini = GeminiProvider(api_key=SecretStr(_TEST_API_KEY), transport=fake_transport)
         orch = Orchestrator(store, providers={"gemini": gemini})
         _advance_to_implementing_with_plan(orch, "patch-utf8", provider_name="gemini")
-        task, resp, _plan = orch.develop_task("patch-utf8", provider_name="gemini")
+        env_redactor, env_err = GitWorktreeManager(repo).build_env_secret_redactor("patch-utf8")
+        assert env_redactor is not None and env_err is None
+        task, resp, _plan = orch.develop_task(
+            "patch-utf8",
+            provider_name="gemini",
+            secret_redactor=env_redactor,
+            secret_redactor_error=env_err,
+        )
         assert task.state == WorkflowState.IMPLEMENTING
         assert resp.agent_result.proposed_patch is not None
         assert resp.agent_result.proposed_patch.compute_sha256() == expected_sha
@@ -550,19 +559,21 @@ def test_secret_in_patch_is_redacted_and_fails_closed_before_apply(
         f'+    return a + b  # "{_TEST_SECRET}"\n'
     )
     expected_pre_redaction_sha = hashlib.sha256(secret_diff.encode("utf-8")).hexdigest()
-    _ev_id, recorded_sha = _record_dev_patch(db_path, "patch-sec", secret_diff)
-    assert recorded_sha == expected_pre_redaction_sha
+    with pytest.raises(ProviderResponseError, match="sensitive secret material"):
+        _record_dev_patch(db_path, "patch-sec", secret_diff)
 
-    # Raw SQLite database must not contain the secret.
+    # Raw SQLite database must not contain the secret or raw patch diff.
     conn = sqlite3.connect(str(db_path))
     try:
         dump_text = "\n".join(conn.iterdump())
     finally:
         conn.close()
     assert _TEST_SECRET not in dump_text
-    assert "[REDACTED]" in dump_text
+    assert "diff --git a/calc.py" not in dump_text
+    assert "unified_diff" not in dump_text
+    assert "patch_omitted" in dump_text
 
-    # Attempting to apply the redacted patch must fail closed without touching the worktree.
+    # Attempting to apply when the tainted patch was rejected must fail closed cleanly.
     rc = cli_main(
         [
             "--db",
@@ -578,7 +589,7 @@ def test_secret_in_patch_is_redacted_and_fails_closed_before_apply(
         ]
     )
     assert rc == 1
-    assert "do not match recorded SHA-256" in capsys.readouterr().err
+    assert "is not an accepted SUCCESS result" in capsys.readouterr().err
     assert _snapshot_tree(wt_path) == wt_before
     assert _snapshot_tree(repo) == main_before
 
@@ -629,7 +640,6 @@ def test_cli_develop_redacts_patch_secret_and_exposes_apply_action(
         "-    return a - b\n"
         f'+    return a + b  # "{_TEST_SECRET}"\n'
     )
-    expected_sha = hashlib.sha256(diff_with_secret.encode("utf-8")).hexdigest()
     orig_default = MockProvider._default_result
 
     def patched_default(request: Any) -> AgentResult:
@@ -672,18 +682,76 @@ def test_cli_develop_redacts_patch_secret_and_exposes_apply_action(
     capsys.readouterr()
     assert cli_main(["--db", str(db_path), "--json", "task", "approve", "dev-cli-p"]) == 0
     capsys.readouterr()
+    # Without --repo (no secret scanner), CLI rejects any returned proposed_patch pre-persistence.
+    rc_no_repo = cli_main(
+        ["--db", str(db_path), "--json", "task", "develop", "dev-cli-p", "--provider", "mock"]
+    )
+    cap_no_repo = capsys.readouterr()
+    assert rc_no_repo == 1
+    assert "secret scanner is required" in cap_no_repo.err
+    assert _TEST_SECRET not in cap_no_repo.out
+    assert _TEST_SECRET not in cap_no_repo.err
+
+    # With --repo, tainted patch is also rejected without storing the secret or raw patch.
+    cli_repo, _cli_wt, _cli_sha = _init_repo_with_worktree(tmp_path, "repo_cli_p", "dev-cli-p")
+    rc_tainted = cli_main(
+        [
+            "--db",
+            str(db_path),
+            "--json",
+            "task",
+            "develop",
+            "dev-cli-p",
+            "--provider",
+            "mock",
+            "--repo",
+            str(cli_repo),
+        ]
+    )
+    cap_tainted = capsys.readouterr()
+    assert rc_tainted == 1
+    assert "sensitive secret material" in cap_tainted.err
+    assert _TEST_SECRET not in cap_tainted.out
+    assert _TEST_SECRET not in cap_tainted.err
+
+    # Clean patch with --repo succeeds and advertises apply_patch.
+    clean_diff = _valid_fix_diff()
+    clean_sha = hashlib.sha256(clean_diff.encode("utf-8")).hexdigest()
+
+    def clean_default(request: Any) -> AgentResult:
+        if request.role == AgentRole.DEVELOPER:
+            return AgentResult(
+                role=AgentRole.DEVELOPER,
+                status=ResultStatus.SUCCESS,
+                summary="Clean patch proposal.",
+                proposed_patch=ProposedPatch(unified_diff=clean_diff),
+                recommended_next_state=WorkflowState.REVIEWING,
+            )
+        return orig_default(request)
+
+    monkeypatch.setattr(MockProvider, "_default_result", staticmethod(clean_default))
     assert (
         cli_main(
-            ["--db", str(db_path), "--json", "task", "develop", "dev-cli-p", "--provider", "mock"]
+            [
+                "--db",
+                str(db_path),
+                "--json",
+                "task",
+                "develop",
+                "dev-cli-p",
+                "--provider",
+                "mock",
+                "--repo",
+                str(cli_repo),
+            ]
         )
         == 0
     )
     raw_out = capsys.readouterr().out
     assert _TEST_SECRET not in raw_out
     out = json.loads(raw_out)
-    assert out["proposal"]["proposed_patch"]["sha256"] == expected_sha
-    assert "[REDACTED]" in out["proposal"]["proposed_patch"]["unified_diff"]
-    assert expected_sha in out["next_actions"]["apply_patch"]
+    assert out["proposal"]["proposed_patch"]["sha256"] == clean_sha
+    assert clean_sha in out["next_actions"]["apply_patch"]
 
     # Non-SUCCESS Developer result must not advertise apply_patch in next_actions.
     def non_success_default(request: Any) -> AgentResult:
@@ -692,7 +760,7 @@ def test_cli_develop_redacts_patch_secret_and_exposes_apply_action(
                 role=AgentRole.DEVELOPER,
                 status=ResultStatus.CHANGES_REQUESTED,
                 summary="Draft patch needs changes.",
-                proposed_patch=ProposedPatch(unified_diff=_valid_fix_diff()),
+                proposed_patch=ProposedPatch(unified_diff=clean_diff),
                 recommended_next_state=None,
             )
         return orig_default(request)
@@ -700,7 +768,18 @@ def test_cli_develop_redacts_patch_secret_and_exposes_apply_action(
     monkeypatch.setattr(MockProvider, "_default_result", staticmethod(non_success_default))
     assert (
         cli_main(
-            ["--db", str(db_path), "--json", "task", "develop", "dev-cli-p", "--provider", "mock"]
+            [
+                "--db",
+                str(db_path),
+                "--json",
+                "task",
+                "develop",
+                "dev-cli-p",
+                "--provider",
+                "mock",
+                "--repo",
+                str(cli_repo),
+            ]
         )
         == 0
     )
@@ -1042,7 +1121,7 @@ def test_integrity_check_flags_corrupted_patch_applied_event(tmp_path: Path) -> 
     finally:
         store2.close()
 
-    # Forged PATCH_APPLIED against a redacted source Developer diff must also fail integrity.
+    # Forged PATCH_APPLIED against a tampered/redacted source Developer diff must fail integrity.
     db_path3 = tmp_path / "patch_int_redacted.db"
     secret_diff = (
         "diff --git a/calc.py b/calc.py\n"
@@ -1053,11 +1132,47 @@ def test_integrity_check_flags_corrupted_patch_applied_event(tmp_path: Path) -> 
         "-    return a - b\n"
         f'+    return a + b  # "{_TEST_SECRET}"\n'
     )
-    sec_ev_id, sec_sha = _record_dev_patch(db_path3, "patch-int-3", secret_diff)
+    sec_sha = hashlib.sha256(secret_diff.encode("utf-8")).hexdigest()
     store3 = SQLiteTaskEventStore(db_path3)
     store3.initialize()
     try:
-        orch3 = Orchestrator(store3)
+        orch3 = Orchestrator(
+            store3,
+            providers={
+                "mock": MockProvider(
+                    scripted_results=[
+                        AgentResult(
+                            role=AgentRole.ARCHITECT,
+                            status=ResultStatus.SUCCESS,
+                            summary="Plan.",
+                            recommended_next_state=WorkflowState.AWAITING_APPROVAL,
+                        )
+                    ]
+                )
+            },
+        )
+        _advance_to_implementing_with_plan(orch3, "patch-int-3")
+        sec_ev_id = "evt_tampered_redacted_dev"
+        store3.append_event(
+            TaskEvent(
+                event_id=sec_ev_id,
+                task_id="patch-int-3",
+                event_type=EventType.AGENT_RESULT_RECORDED,
+                from_state=WorkflowState.IMPLEMENTING,
+                to_state=WorkflowState.IMPLEMENTING,
+                actor="developer",
+                payload={
+                    "role": AgentRole.DEVELOPER.value,
+                    "status": ResultStatus.SUCCESS.value,
+                    "summary": "Tampered redacted source diff.",
+                    "proposed_patch": {
+                        "format": "unified_diff",
+                        "unified_diff": redact_text(secret_diff),
+                        "sha256": sec_sha,
+                    },
+                },
+            )
+        )
         sec_ev = orch3.get_history("patch-int-3")[-1]
         store3.append_event(
             TaskEvent(

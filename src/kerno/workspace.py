@@ -22,6 +22,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
@@ -2671,3 +2672,35 @@ class GitWorktreeManager:
             untracked_files=untracked_files,
             untracked_truncated=untracked_truncated,
         )
+
+    def build_env_secret_redactor(
+        self,
+        task_id: str,
+    ) -> tuple[Callable[[str], str] | None, str | None]:
+        """Build a fail-closed redactor callable for tracked, untracked, and ignored ``.env``.
+
+        Reads ``.env`` / ``.env.*`` sources strictly in memory (using the same pathspec-scoped
+        discovery and size/binary/symlink limits as ``diff()``), re-verifies the worktree
+        snapshot afterward, and returns ``(redactor_fn, None)`` or ``(None, error_reason)``.
+        """
+        snap = self.snapshot(task_id)
+        resolved_wt = Path(snap.worktree_path)
+        env_rules, env_omission = self._collect_env_secrets(resolved_wt)
+        snap_after = self.snapshot(task_id)
+        if (
+            snap_after.branch != snap.branch
+            or snap_after.head_commit_sha != snap.head_commit_sha
+            or snap_after.fingerprint != snap.fingerprint
+            or snap_after.ignored_policy != snap.ignored_policy
+        ):
+            raise WorkspaceError(
+                f"Task worktree for '{snap.task_id}' changed while scanning .env secrets; "
+                "refusing to return stale secret rules."
+            )
+        if env_omission is not None:
+            return None, env_omission
+
+        def _redact(text: str) -> str:
+            return _redact_with_env_values(text, env_rules)
+
+        return _redact, None

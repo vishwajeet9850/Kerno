@@ -370,6 +370,17 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional additional focus for this single proposal-only DEVELOPER request.",
     )
+    dev_p.add_argument(
+        "--repo",
+        type=Path,
+        default=None,
+        help=(
+            "Optional repository root to scan tracked, untracked, and ignored .env files in "
+            "memory and enable safe proposed_patch persistence. When omitted, develop runs in "
+            "patch-free proposal-only mode and rejects any returned proposed_patch without "
+            "storing it."
+        ),
+    )
 
     app_patch_p = task_sub.add_parser(
         "apply-patch",
@@ -735,11 +746,19 @@ def _handle_task_command(
         return payload
 
     if cmd == "develop":
+        secret_redactor = None
+        secret_redactor_error = None
+        if args.repo is not None:
+            secret_redactor, secret_redactor_error = GitWorktreeManager(
+                args.repo
+            ).build_env_secret_redactor(args.task_id)
         retry_review_ev, retry_ver_ev = orchestrator.get_current_retry_feedback(args.task_id)
         task, response, approved_plan = orchestrator.develop_task(
             args.task_id,
             provider_name=args.provider,
             prompt=args.prompt,
+            secret_redactor=secret_redactor,
+            secret_redactor_error=secret_redactor_error,
         )
         rec = response.agent_result.recommended_next_state
         failed = response.agent_result.status == ResultStatus.FAILED
@@ -750,7 +769,10 @@ def _handle_task_command(
         if not failed:
             next_actions["review"] = f"kerno task transition {task.task_id} --to REVIEWING"
             next_actions["pause"] = f"kerno task transition {task.task_id} --to AWAITING_APPROVAL"
-        proposal_dump = redact_value(response.agent_result.model_dump(mode="json"))
+        proposal_dump = redact_value(
+            response.agent_result.model_dump(mode="json"),
+            text_redactor=secret_redactor,
+        )
         if response.agent_result.proposed_patch is not None:
             # Keep pre-redaction SHA-256 visible while secret values stay redacted.
             proposal_dump["proposed_patch"]["sha256"] = (

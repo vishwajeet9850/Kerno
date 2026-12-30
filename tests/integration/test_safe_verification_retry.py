@@ -39,6 +39,7 @@ from kerno import (
 )
 from kerno.cli import main as cli_main
 from kerno.orchestrator import PATCH_REVERT_ACTOR, VERIFIED_PATCH_RETRY_SCOPE
+from kerno.security import redact_text
 
 pytestmark = pytest.mark.integration
 
@@ -186,7 +187,14 @@ def _setup_failed_verification_task(
         )
         orch.plan_task(task_id, provider_name="mock")
         orch.approve_task(task_id)
-        orch.develop_task(task_id, provider_name="mock")
+        env_redactor, env_err = GitWorktreeManager(repo).build_env_secret_redactor(task_id)
+        assert env_redactor is not None and env_err is None
+        orch.develop_task(
+            task_id,
+            provider_name="mock",
+            secret_redactor=env_redactor,
+            secret_redactor_error=env_err,
+        )
         dev_ev_id = orch.get_history(task_id)[-1].event_id
     finally:
         store.close()
@@ -387,6 +395,7 @@ def test_prepare_retry_success_preserves_evidence_ignored_data_and_main(
                 summary="Attempt 2 fix.",
                 proposed_patch=ProposedPatch(unified_diff=patch2),
             ),
+            secret_redactor=redact_text,
         )
     finally:
         store.close()
@@ -752,6 +761,7 @@ def test_prepare_retry_handles_concurrent_state_and_budget_changes_during_revert
                 summary="Attempt 2 after race.",
                 proposed_patch=ProposedPatch(unified_diff=diff2),
             ),
+            secret_redactor=redact_text,
         )
     finally:
         s_impl.close()
