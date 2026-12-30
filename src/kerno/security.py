@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Callable
 from typing import Any
 
 from pydantic import SecretStr
@@ -121,22 +122,34 @@ def redact_text(text: str) -> str:
     return scrubbed
 
 
-def redact_value(value: Any, *, _key_hint: str | None = None) -> Any:
+def redact_value(
+    value: Any,
+    *,
+    text_redactor: Callable[[str], str] | None = None,
+    _key_hint: str | None = None,
+) -> Any:
     """Recursively redact secrets inside mappings, sequences, SecretStr, and strings."""
     if isinstance(value, SecretStr):
         return REDACTED
     if _key_hint is not None and is_sensitive_key(_key_hint):
         return REDACTED if value is not None else None
     if isinstance(value, str):
+        if text_redactor is not None:
+            return redact_text(text_redactor(value))
         return redact_text(value)
     if isinstance(value, dict):
-        return {str(k): redact_value(v, _key_hint=str(k)) for k, v in value.items()}
+        return {
+            (redact_text(text_redactor(str(k))) if text_redactor is not None else str(k)): (
+                redact_value(v, text_redactor=text_redactor, _key_hint=str(k))
+            )
+            for k, v in value.items()
+        }
     if isinstance(value, list):
-        return [redact_value(item) for item in value]
+        return [redact_value(item, text_redactor=text_redactor) for item in value]
     if isinstance(value, tuple):
-        return tuple(redact_value(item) for item in value)
+        return tuple(redact_value(item, text_redactor=text_redactor) for item in value)
     if isinstance(value, set):
-        return {redact_value(item) for item in value}
+        return {redact_value(item, text_redactor=text_redactor) for item in value}
     return value
 
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import sqlite3
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from kerno import (
     Orchestrator,
     ProposedPatch,
     ProviderError,
+    ProviderResponseError,
     ResultStatus,
     ReviewFinding,
     SQLiteTaskEventStore,
@@ -1501,7 +1503,14 @@ def test_review_feedback_with_cli_apply_patch_and_prepare_retry(
         orch.create_task("E2E feedback", "Fix add()", max_retries=2, task_id="e2e-fb")
         orch.plan_task("e2e-fb", provider_name="mock")
         orch.approve_task("e2e-fb")
-        orch.develop_task("e2e-fb", provider_name="mock")
+        env_redactor, env_err = GitWorktreeManager(repo).build_env_secret_redactor("e2e-fb")
+        assert env_redactor is not None and env_err is None
+        orch.develop_task(
+            "e2e-fb",
+            provider_name="mock",
+            secret_redactor=env_redactor,
+            secret_redactor_error=env_err,
+        )
     finally:
         store.close()
 
@@ -1575,3 +1584,335 @@ def test_review_feedback_with_cli_apply_patch_and_prepare_retry(
         store.close()
 
     assert _git(repo, "rev-parse", "HEAD") == base_sha
+
+
+def test_develop_rejects_patch_with_ignored_env_secret_and_scans_all_sqlite_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Reject patches carrying unrecognized ignored .env secrets; scan ALL SQLite rows."""
+    repo = tmp_path / "repo_patch_env_leak"
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "core.autocrlf", "false")
+    _git(repo, "config", "user.name", "Kerno Test")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    (repo / ".gitignore").write_text(".kerno/\n.env\n", encoding="utf-8", newline="\n")
+    (repo / "calc.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a - b\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    _git(repo, "add", ".gitignore", "calc.py")
+    _git(repo, "commit", "-m", "Initial commit")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    wt_info = GitWorktreeManager(repo).create("patch-env-leak")
+    wt_path = Path(wt_info.worktree_path).resolve()
+
+    ignored_secret = "amber-velvet-dock-91"  # noqa: S105
+    assert redact_text(ignored_secret) == ignored_secret
+    (wt_path / ".env").write_text(
+        f"IGNORED_LOCAL_SENTINEL={ignored_secret}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    tainted_diff = (
+        "diff --git a/calc.py b/calc.py\n"
+        "--- a/calc.py\n"
+        "+++ b/calc.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        " def add(a: int, b: int) -> int:\n"
+        "-    return a - b\n"
+        f"+    # note: {ignored_secret}\n"
+        "+    return a * b\n"
+    )
+    clean_diff = (
+        "diff --git a/calc.py b/calc.py\n"
+        "--- a/calc.py\n"
+        "+++ b/calc.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        " def add(a: int, b: int) -> int:\n"
+        "-    return a - b\n"
+        "+    return a + b\n"
+    )
+    clean_sha = hashlib.sha256(clean_diff.encode("utf-8")).hexdigest()
+
+    db_path = tmp_path / "patch_env_leak.db"
+    env_redactor, env_err = GitWorktreeManager(repo).build_env_secret_redactor("patch-env-leak")
+    assert env_redactor is not None and env_err is None
+
+    store = SQLiteTaskEventStore(db_path)
+    store.initialize()
+    try:
+        mock = MockProvider(
+            scripted_results=[
+                AgentResult(
+                    role=AgentRole.ARCHITECT,
+                    status=ResultStatus.SUCCESS,
+                    summary="Fix add().",
+                    recommended_next_state=WorkflowState.AWAITING_APPROVAL,
+                ),
+                AgentResult(
+                    role=AgentRole.DEVELOPER,
+                    status=ResultStatus.SUCCESS,
+                    summary=f"Tainted patch echoing {ignored_secret}.",
+                    proposed_patch=ProposedPatch(unified_diff=tainted_diff),
+                    recommended_next_state=WorkflowState.REVIEWING,
+                ),
+                AgentResult(
+                    role=AgentRole.DEVELOPER,
+                    status=ResultStatus.SUCCESS,
+                    summary=f"Clean patch, though summary echoed {ignored_secret}.",
+                    proposed_patch=ProposedPatch(unified_diff=clean_diff),
+                    recommended_next_state=WorkflowState.REVIEWING,
+                ),
+            ]
+        )
+        orch = Orchestrator(store, providers={"mock": mock})
+        orch.create_task("Patch env leak", "Reject ignored env secrets", task_id="patch-env-leak")
+        orch.plan_task("patch-env-leak", provider_name="mock")
+        orch.approve_task("patch-env-leak")
+
+        # Tainted patch must be rejected without storing raw unified_diff or secret summary.
+        with pytest.raises(ProviderResponseError, match="sensitive secret material"):
+            orch.develop_task(
+                "patch-env-leak",
+                provider_name="mock",
+                secret_redactor=env_redactor,
+                secret_redactor_error=env_err,
+            )
+
+        # Clean patch succeeds with byte-exact SHA-256; secret in summary is redacted.
+        orch.develop_task(
+            "patch-env-leak",
+            provider_name="mock",
+            secret_redactor=env_redactor,
+            secret_redactor_error=env_err,
+        )
+        recorded = [
+            ev
+            for ev in orch.get_history("patch-env-leak")
+            if ev.event_type.value == "agent.result_recorded"
+            and ev.payload.get("role") == "developer"
+        ]
+        assert len(recorded) == 1
+        assert recorded[0].payload["proposed_patch"]["sha256"] == clean_sha
+        assert "[REDACTED]" in recorded[0].payload["summary"]
+    finally:
+        store.close()
+
+    # Clean patch still applies cleanly via CLI with exact SHA verification.
+    assert (
+        cli_main(
+            [
+                "--db",
+                str(db_path),
+                "--json",
+                "task",
+                "apply-patch",
+                "patch-env-leak",
+                "--repo",
+                str(repo),
+                "--expected-sha256",
+                clean_sha,
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    # Also test CLI `task develop --repo` rejects a tainted patch cleanly.
+    orig_default = MockProvider._default_result
+    monkeypatch.setattr(
+        MockProvider,
+        "_default_result",
+        staticmethod(
+            lambda req: AgentResult(
+                role=req.role,
+                status=ResultStatus.SUCCESS,
+                summary=f"CLI tainted {ignored_secret}",
+                proposed_patch=ProposedPatch(unified_diff=tainted_diff),
+                recommended_next_state=WorkflowState.REVIEWING,
+            )
+        ),
+    )
+    rc_cli = cli_main(
+        [
+            "--db",
+            str(db_path),
+            "--json",
+            "task",
+            "develop",
+            "patch-env-leak",
+            "--provider",
+            "mock",
+            "--repo",
+            str(repo),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc_cli == 1
+    assert ignored_secret not in captured.out
+    assert ignored_secret not in captured.err
+    monkeypatch.setattr(MockProvider, "_default_result", orig_default)
+
+    # Fail-closed when ignored .env becomes oversized: develop_task refuses before dispatch,
+    # and record_agent_result rejects proposed_patch without storing it.
+    (wt_path / ".env").write_text(
+        f"PAD={'q' * (MAX_UNTRACKED_REDACT_READ_BYTES + 64)}\nSECRET={ignored_secret}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    bad_redactor, bad_err = GitWorktreeManager(repo).build_env_secret_redactor("patch-env-leak")
+    assert bad_redactor is None and bad_err is not None
+    store = SQLiteTaskEventStore(db_path)
+    store.initialize()
+    try:
+        mock2 = MockProvider(
+            scripted_results=[
+                AgentResult(
+                    role=AgentRole.DEVELOPER,
+                    status=ResultStatus.SUCCESS,
+                    summary="Should not dispatch.",
+                    proposed_patch=ProposedPatch(unified_diff=tainted_diff),
+                    recommended_next_state=WorkflowState.REVIEWING,
+                )
+            ]
+        )
+        orch2 = Orchestrator(store, providers={"mock": mock2})
+        with pytest.raises(ProviderError, match="Secret scan failed closed"):
+            orch2.develop_task(
+                "patch-env-leak",
+                provider_name="mock",
+                secret_redactor=bad_redactor,
+                secret_redactor_error=bad_err,
+            )
+        assert mock2.requests == []
+        with pytest.raises(ProviderResponseError, match="secret scan failed closed"):
+            orch2.record_agent_result(
+                "patch-env-leak",
+                AgentResult(
+                    role=AgentRole.DEVELOPER,
+                    status=ResultStatus.SUCCESS,
+                    summary=f"Direct record {ignored_secret}",
+                    proposed_patch=ProposedPatch(unified_diff=tainted_diff),
+                    recommended_next_state=WorkflowState.REVIEWING,
+                ),
+                secret_redactor=bad_redactor,
+                secret_redactor_error=bad_err,
+            )
+    finally:
+        store.close()
+
+    # Scan EVERY persisted SQLite row across ALL tables with ZERO exclusions
+    # (including complete AGENT_RESULT_RECORDED and AGENT_RESULT_REJECTED payloads).
+    conn = sqlite3.connect(str(db_path))
+    try:
+        table_names = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+            ).fetchall()
+        ]
+        assert "tasks" in table_names
+        assert "task_events" in table_names
+        for table in table_names:
+            rows = conn.execute(f"SELECT * FROM {table}").fetchall()  # noqa: S608
+            assert ignored_secret not in json.dumps(rows), f"Secret leaked in SQLite table {table}"
+        dump_text = "\n".join(conn.iterdump())
+        assert ignored_secret not in dump_text
+    finally:
+        conn.close()
+
+    assert _git(repo, "rev-parse", "HEAD") == base_sha
+
+
+def test_record_agent_result_rejects_proposed_patch_without_scanner(
+    tmp_path: Path,
+) -> None:
+    """record_agent_result must fail closed when proposed_patch arrives without a scanner."""
+    db_path = tmp_path / "no_scanner_patch.db"
+    unrecognized_secret = "granite-lantern-fjord-88"  # noqa: S105
+    assert redact_text(unrecognized_secret) == unrecognized_secret
+    unified_diff = (
+        "diff --git a/calc.py b/calc.py\n"
+        "--- a/calc.py\n"
+        "+++ b/calc.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        " def add(a: int, b: int) -> int:\n"
+        "-    return a - b\n"
+        f"+    # secret: {unrecognized_secret}\n"
+        "+    return a + b\n"
+    )
+    expected_sha = hashlib.sha256(unified_diff.encode("utf-8")).hexdigest()
+    store = SQLiteTaskEventStore(db_path)
+    store.initialize()
+    try:
+        orch = Orchestrator(store)
+        orch.create_task("No scanner", "Reject unscanned patch", task_id="no-scan-1")
+        orch.transition_task("no-scan-1", WorkflowState.PLANNING)
+        orch.record_agent_result(
+            "no-scan-1",
+            AgentResult(
+                role=AgentRole.ARCHITECT,
+                status=ResultStatus.SUCCESS,
+                summary="Plan.",
+                recommended_next_state=WorkflowState.AWAITING_APPROVAL,
+            ),
+            apply_recommended_transition=True,
+        )
+        orch.approve_task("no-scan-1")
+
+        # Calling record_agent_result with proposed_patch and NO scanner must fail closed.
+        with pytest.raises(ProviderResponseError, match="secret scanner is required") as exc_info:
+            orch.record_agent_result(
+                "no-scan-1",
+                AgentResult(
+                    role=AgentRole.DEVELOPER,
+                    status=ResultStatus.SUCCESS,
+                    summary=f"Summary echoing {unrecognized_secret}",
+                    proposed_patch=ProposedPatch(unified_diff=unified_diff),
+                    recommended_next_state=WorkflowState.REVIEWING,
+                ),
+            )
+        assert unrecognized_secret not in str(exc_info.value)
+
+        events = orch.get_history("no-scan-1")
+        rej_events = [ev for ev in events if ev.event_type.value == "agent.result_rejected"]
+        assert len(rej_events) == 1
+        meta = rej_events[0].payload["submitted_result_meta"]
+        assert meta["patch_omitted"] is True
+        assert meta["patch_sha256"] == expected_sha
+        assert meta["scan_failure_code"] == "missing_secret_redactor"
+        assert "submitted_result" not in rej_events[0].payload
+        assert "unified_diff" not in json.dumps(rej_events[0].payload)
+        assert orch.get_task("no-scan-1").state == WorkflowState.IMPLEMENTING
+    finally:
+        store.close()
+
+    # Unfiltered SQLite audit across ALL tables and full dump.
+    conn = sqlite3.connect(str(db_path))
+    try:
+        table_names = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+            ).fetchall()
+        ]
+        assert "tasks" in table_names
+        assert "task_events" in table_names
+        for table in table_names:
+            rows = conn.execute(f"SELECT * FROM {table}").fetchall()  # noqa: S608
+            serialized = json.dumps(rows)
+            assert unrecognized_secret not in serialized, f"Secret leaked in {table}"
+            assert "diff --git a/calc.py" not in serialized, f"Unified diff leaked in {table}"
+            assert "return a + b" not in serialized, f"Patch body leaked in {table}"
+        dump_text = "\n".join(conn.iterdump())
+        assert unrecognized_secret not in dump_text
+        assert "diff --git a/calc.py" not in dump_text
+        assert "return a + b" not in dump_text
+    finally:
+        conn.close()

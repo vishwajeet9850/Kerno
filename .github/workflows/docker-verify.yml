@@ -57,6 +57,10 @@ jobs:
         shell: bash
         run: python scripts/verify_docker_smoke.py --image kerno-verify-smoke:ci
 
+      - name: Run real Docker M2 exit-gate acceptance check (scripted MockProvider)
+        shell: bash
+        run: python scripts/verify_m2_exit_gate.py --image kerno-verify-smoke:ci
+
       - name: Remove smoke-test image
         if: always()
         shell: bash
